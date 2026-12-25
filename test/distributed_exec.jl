@@ -49,6 +49,43 @@ Base.compilecache(Base.identify_package("TestPkg"))
     popfirst!(Base.LOAD_PATH)
 end
 
+# Overlapping loads of two tasks: ABExt, the extension of A that B triggers, waits for a task
+# that loads Other
+mktempdir() do dir
+    a, b = "a6c5f0a1-0000-0000-0000-000000000001", "a6c5f0a1-0000-0000-0000-000000000002"
+    function package(path, on_node_1="")
+        mkpath(dirname(joinpath(dir, path)))
+        write(joinpath(dir, path), "__precompile__(false)\nmodule $(splitext(basename(path))[1])\n",
+              "if getpid() == $(getpid())\n$on_node_1\nend\nend\n")
+    end
+    package("A/src/A.jl", "Base.require(Main, :OnlyNode1)")
+    package("A/ext/ABExt.jl", "wait(schedule(Main.load_other))")
+    foreach(package, ("B/src/B.jl", "OnlyNode1.jl", "Other.jl"))
+    write(joinpath(dir, "A/Project.toml"),
+          "name = \"A\"\nuuid = \"$a\"\n[weakdeps]\nB = \"$b\"\n[extensions]\nABExt = \"B\"\n")
+    write(joinpath(dir, "B/Project.toml"), "name = \"B\"\nuuid = \"$b\"\n")
+    @everywhere pushfirst!(LOAD_PATH, $dir)
+    global load_other = @task Base.require(Main, :Other)
+    P = Base.PkgId("P")
+    @lock Base.require_lock begin
+        # as `Base.require_stdlib` does for an extension if its parent, here P, isn't loaded
+        Base.EXT_PRIMED[Base.PkgId("Other")] = [P]
+        # as `Base.include_package_for_output` does in a process that precompiles P
+        push!(Base.precompilation_stack, P)
+        Base.start_loading(P, UInt128(0), false)
+    end
+    Base.require(Main, :A)
+    Base.require(Main, :B)
+    @lock Base.require_lock Base.end_loading(P, nothing)
+    pop!(Base.precompilation_stack)
+    @everywhere popfirst!(LOAD_PATH)
+    for p in workers()
+        order = remotecall_fetch(() -> nameof.(Base.loaded_modules_order), p)
+        # not OnlyNode1, which A loads only on node 1; ABExt last, as the worker loads it itself
+        @test filter(in((:A, :B, :ABExt, :OnlyNode1, :Other)), order) == [:A, :Other, :B, :ABExt]
+    end
+end
+
 @everywhere using Test, Random, LinearAlgebra
 
 id_me = myid()

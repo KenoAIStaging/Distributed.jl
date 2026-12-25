@@ -73,17 +73,28 @@ export
     check_same_host
 
 function _require_callback(mod::Base.PkgId)
-    if Base.toplevel_load[] && myid() == 1 && nprocs() > 1
-        # broadcast top-level (e.g. from Main) import/using from node 1 (only)
-        @sync for p in procs()
-            p == 1 && continue
-            # Extensions are already loaded on workers by their triggers being loaded
-            # so no need to fire the callback upon extension being loaded on master.
-            Base.loading_extension && continue
-            @async_unwrap remotecall_wait(p) do
-                Base.require(mod)
-                nothing
-            end
+    myid() == 1 && nprocs() > 1 || return
+    task = current_task()
+    @lock Base.require_lock begin
+        # `EXT_PRIMED` has the parent and the triggers of each extension, and the workers
+        # load an extension themselves once they have these. But `Base.require_stdlib` can
+        # enter an extension with only its parent, before the workers have that: `]` in the
+        # REPL does so.
+        length(get(Base.EXT_PRIMED, mod, ())) > 1 && return
+        # `package_locks` has the packages that are being loaded, each with the task that
+        # loads it. If this task is still loading another one, `mod` was loaded for that
+        # one, and the workers load it with that one if they need it. This doesn't apply to
+        # the package that this process precompiles, which the workers don't load.
+        for (pkg, (owner,)) in Base.package_locks
+            owner === task && pkg ∉ Base.precompilation_stack && return
+        end
+    end
+    # broadcast top-level (e.g. from Main) import/using from node 1 (only)
+    @sync for p in procs()
+        p == 1 && continue
+        @async_unwrap remotecall_wait(p) do
+            Base.require(mod)
+            nothing
         end
     end
 end

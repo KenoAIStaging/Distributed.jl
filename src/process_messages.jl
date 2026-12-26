@@ -201,7 +201,11 @@ end
 
 ## message event handlers ##
 function process_messages(r_stream::TCPSocket, w_stream::TCPSocket, incoming::Bool=true)
-    errormonitor(@async process_tcp_streams(r_stream, w_stream, incoming))
+    # shielded from cancellation: the connection outlives the evaluation or request that opens it
+    t = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+        @async process_tcp_streams(r_stream, w_stream, incoming)
+    end
+    errormonitor(t)
 end
 
 function process_tcp_streams(r_stream::TCPSocket, w_stream::TCPSocket, incoming::Bool)
@@ -231,7 +235,11 @@ Julia version number to perform the authentication handshake.
 See also [`cluster_cookie`](@ref).
 """
 function process_messages(r_stream::IO, w_stream::IO, incoming::Bool=true)
-    errormonitor(@async message_handler_loop(r_stream, w_stream, incoming))
+    # shielded from cancellation, as above
+    t = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+        @async message_handler_loop(r_stream, w_stream, incoming)
+    end
+    errormonitor(t)
 end
 
 function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)

@@ -229,6 +229,7 @@ function serialize_to_parts(serializer::ClusterSerializer, header, msg)
     empty!(serializer.msg_glbs)
     try
         write_msg(buffer, serializer, header, msg)
+        Base.@cancel_check  # once it is being sent, it is too late
     catch
         take_parts!(buffer)
         forget_msg(serializer)
@@ -242,20 +243,81 @@ function send_msg_(w::Worker, header, msg, now::Bool)
     if myid() != 1 && !isa(msg, IdentifySocketMsg) && !isa(msg, IdentifySocketAckMsg)
         wait(w.initialized)
     end
-    io = w.w_stream
-    lock(io)
-    try
-        for part in serialize_to_parts(w.w_serializer, header, msg)
+    cut_off_send(w) && return nothing
+    @lock w.send_lock begin
+        # the caller of the last message may have been interrupted while this waited for the lock
+        cut_off_send(w) && return nothing
+        pending = @atomic w.pending_send
+        if pending !== nothing
+            wait(pending[1]; throw=false)
+            if istaskfailed(pending[1])
+                (@atomic w.state) === W_CONNECTED && throw(ProcessExitedException(w.id))
+                return nothing  # `w` is being removed, see `cut_off_send`
+            end
+            @atomic w.pending_send = nothing
+        end
+        parts = serialize_to_parts(w.w_serializer, header, msg)
+        if now
+            # The task that sends a result is only there for this, so nothing but its scope could
+            # interrupt it. Don't wait for another task here: the later `synctake` is unlocked, the
+            # more likely the next `take_ref` locks it before `put_ref` does, and both hang.
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+                write_parts(w.w_stream, parts, true)
+            end
+        else
+            flush_gc = w.gcflag
+            write_parts_in_task(w, parts, !flush_gc)
+            flush_gc && flush_gc_msgs(w)
+        end
+    end
+    return nothing
+end
+
+function write_parts(io::IO, parts::Vector{Vector}, flush_io::Bool)
+    @lock io begin
+        for part in parts
             write(io, part)
         end
-        if !now && w.gcflag
-            flush_gc_msgs(w)
-        else
-            flush(io)
-        end
-    finally
-        unlock(io)
+        flush_io && flush(io)
     end
+    return nothing
+end
+
+# If the caller is interrupted, this ends only the wait for the task, which goes on: if the rest of a
+# message were missing, the reader would take the next message for it.
+function write_parts_in_task(w::Worker, parts::Vector{Vector}, flush_io::Bool)
+    source = Base.CancellationTokenSource()
+    task = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+        Threads.@spawn :samepool write_parts(w.w_stream, parts, flush_io)
+    end
+    @atomic w.pending_send = (task, source, false)
+    try
+        wait(task; throw=false)
+    catch
+        @atomic w.pending_send = (task, source, true)
+        rethrow()
+    end
+    @atomic w.pending_send = nothing
+    istaskfailed(task) && throw(task.result)
+    return nothing
+end
+
+# `rmprocs` and `exit` must not wait for the rest of a message whose caller was interrupted. And they
+# cannot wait for one if they run on top of the task that writes it: when a signal such as ^C ends the
+# process, the exit hooks run in the task that thread 1 ran last. Then close the connection instead of
+# sending `exit`. The worker exits when it loses the connection.
+function cut_off_send(w::Worker)
+    pending = @atomic w.pending_send
+    (@atomic w.state) === W_TERMINATING && pending !== nothing || return false
+    task, source, interrupted = pending
+    istaskdone(task) && return false
+    if interrupted
+        Base.cancel!(source)
+    elseif task !== current_task()
+        return false
+    end
+    close(w.w_stream)
+    return true
 end
 
 function flush_gc_msgs()

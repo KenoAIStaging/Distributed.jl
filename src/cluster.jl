@@ -128,7 +128,7 @@ mutable struct Worker
         w = Worker(id)
         w.r_stream = r_stream
         w.w_stream = buffer_writes(w_stream)
-        w.w_serializer = ClusterSerializer(w.w_stream)
+        w.w_serializer = ClusterSerializer(MsgBuffer(w.w_stream))
         w.manager = manager
         w.config = config
         w.version = version

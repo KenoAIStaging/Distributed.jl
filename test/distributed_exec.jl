@@ -1251,6 +1251,60 @@ let
     @test_throws RemoteException fetch(ref)
 end
 
+# Serialization error recovery test: nothing of the message is sent, and the next one arrives.
+struct NotSerializable end
+Serialization.serialize(::AbstractSerializer, ::NotSerializable) = error("not serializable")
+
+global unsent_v1 = [1, 2]
+let bad = NotSerializable()
+    for call in (remotecall, remotecall_fetch, remotecall_wait, remote_do)
+        @test_throws "not serializable" call(identity, wrkr1, bad)
+        @test remotecall_fetch(+, wrkr1, 40, 2) == 42
+        @test_throws "not serializable" call(()->bad, wrkr1)
+        @test remotecall_fetch(()->:test, wrkr1) === :test
+    end
+
+    # more than the stream buffers
+    @test_throws "not serializable" remotecall_fetch(tuple, wrkr1, zeros(10^6), string.(1:10^5), bad)
+    @test remotecall_fetch(+, wrkr1, 40, 2) == 42
+
+    # functions and globals that were in the message are sent again
+    f = ()->sum(unsent_v1)
+    @test_throws "not serializable" remotecall_fetch(tuple, wrkr1, f, bad)
+    @test remotecall_fetch(f, wrkr1) == 3
+    global unsent_v1 = [3, 4]
+    @test_throws "not serializable" remotecall_fetch(tuple, wrkr1, f, bad)
+    @test remotecall_fetch(f, wrkr1) == 7
+
+    # the error is in the code of a function
+    f = @eval ()->(unsent_v1, $bad)
+    @test_throws "not serializable" remotecall_fetch(f, wrkr1)
+    @test remotecall_fetch(()->sum(unsent_v1), wrkr1) == 7
+end
+
+# Large arrays are sent without a copy
+let v = collect(1:10^5)
+    m = Memory{Int}(undef, 10^5)
+    copyto!(m, v)
+    for x in Any[v, reshape(v, 100, :), view(v, 2:10^5), m, isodd.(v), Vector{Bool}(isodd.(v)),
+                 tuple.(v, 0x01), Any[v, 1, copy(v), "a", zeros(10^5)]]
+        y = remotecall_fetch(identity, wrkr1, x)
+        @test typeof(y) == typeof(x) && y == x
+    end
+    @test remotecall_fetch((x, y)->x === y, wrkr1, v, v)
+
+    # an array that is resized after it was serialized
+    serializer = Distributed.ClusterSerializer(Distributed.MsgBuffer(IOBuffer()))
+    parts = Distributed.serialize_to_parts(serializer, Distributed.MsgHeader(), Distributed.ResultMsg((v, 1)))
+    push!(v, 0)
+    io = IOBuffer()
+    foreach(part->write(io, part), parts)
+    seekstart(io)
+    _, msg = Distributed.read_msg(io, Distributed.ClusterSerializer(io))
+    @test msg.value == (1:10^5, 1)
+    @test eof(io)
+end
+
 # Test the behaviour of remotecall(f, ::AbstractWorkerPool), this should
 # keep the worker out of the pool until the underlying remotecall has
 # finished.

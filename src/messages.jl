@@ -190,6 +190,53 @@ function read_msg(io::IO, serializer::AbstractSerializer, boundary::Vector{UInt8
     return header, msg
 end
 
+# The `io` of a worker's serializer. It keeps a message until all of it has been serialized, because
+# `serialize` can throw at any point. If the first part of a message had been sent by then, the
+# reader would take the next message for the rest of it.
+mutable struct MsgBuffer{I<:IO} <: IO
+    const stream::I
+    const parts::Vector{Vector}
+    buf::IOBuffer  # what follows `parts`
+end
+MsgBuffer(stream::IO) = MsgBuffer(stream, Vector[], IOBuffer())
+
+write(io::MsgBuffer, b::UInt8) = write(io.buf, b)
+unsafe_write(io::MsgBuffer, p::Ptr{UInt8}, n::UInt) = unsafe_write(io.buf, p, n)
+isopen(io::MsgBuffer) = isopen(io.stream)
+worker_id_from_socket(io::MsgBuffer) = worker_id_from_socket(io.stream)
+
+# Large arrays are not copied. The new `Vector` keeps its length if `a` is resized before it is sent.
+# `Bool`s are not written as they are in memory.
+function serialize_array_data(io::MsgBuffer, a::Union{Array, Memory})
+    if eltype(a) === Bool || sizeof(a) < SZ_UNBUFFERED_IO
+        return serialize_array_data(io.buf, a)
+    end
+    push!(io.parts, take!(io.buf), a isa Array ? reshape(a, length(a)) : wrap(Array, a))
+    return sizeof(a)
+end
+
+# Empty the buffer and return what was in it, to be written in this order.
+function take_parts!(io::MsgBuffer)
+    parts = push!(copy(io.parts), take!(io.buf))
+    empty!(io.parts)
+    io.buf = IOBuffer()  # the old one refers to its data until it is written to
+    return parts
+end
+
+function serialize_to_parts(serializer::ClusterSerializer, header, msg)
+    buffer = serializer.io::MsgBuffer
+    empty!(serializer.msg_tnobjs)
+    empty!(serializer.msg_glbs)
+    try
+        write_msg(buffer, serializer, header, msg)
+    catch
+        take_parts!(buffer)
+        forget_msg(serializer)
+        rethrow()
+    end
+    return take_parts!(buffer)
+end
+
 function send_msg_(w::Worker, header, msg, now::Bool)
     check_worker_state(w)
     if myid() != 1 && !isa(msg, IdentifySocketMsg) && !isa(msg, IdentifySocketAckMsg)
@@ -198,7 +245,9 @@ function send_msg_(w::Worker, header, msg, now::Bool)
     io = w.w_stream
     lock(io)
     try
-        write_msg(io, w.w_serializer, header, msg)
+        for part in serialize_to_parts(w.w_serializer, header, msg)
+            write(io, part)
+        end
         if !now && w.gcflag
             flush_gc_msgs(w)
         else

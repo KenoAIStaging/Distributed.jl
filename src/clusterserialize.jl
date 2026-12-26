@@ -5,7 +5,7 @@ using Serialization: serialize_cycle, deserialize_cycle, writetag,
                      TYPENAME_TAG, TASK_TAG, reset_state, serialize_type
 using Serialization.__deserialized_types__
 
-import Serialization: object_number, lookup_object_number, remember_object
+import Serialization: object_number, lookup_object_number, remember_object, serialize_array_data
 
 mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
     io::I
@@ -20,9 +20,14 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
                                                  # anonymous functions.
     anonfunc_id::UInt64
 
+    # What the current message changes in the fields above, for `forget_msg`.
+    msg_tnobjs::Vector{UInt64}                   # TypeName objects that it sends whole
+    msg_glbs::Dict{Symbol, Union{Nothing, Tuple{UInt64, WeakRef}}}  # entries of glbs_sent before it
+
     function ClusterSerializer{I}(io::I) where I<:IO
         new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
-            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, WeakRef}}(), Dict{UInt64, Vector{Symbol}}(), 0)
+            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, WeakRef}}(), Dict{UInt64, Vector{Symbol}}(), 0,
+            UInt64[], Dict{Symbol, Union{Nothing, Tuple{UInt64, WeakRef}}}())
     end
 end
 ClusterSerializer(io::IO) = ClusterSerializer{typeof(io)}(io)
@@ -82,6 +87,7 @@ function serialize(s::ClusterSerializer, t::Core.TypeName)
     serialize(s, send_whole)
     write(s.io, identifier)
     if send_whole
+        push!(s.msg_tnobjs, identifier)
         # Track globals referenced in this anonymous function.
         # This information is used to resend modified globals when we
         # only send the identifier.
@@ -150,6 +156,7 @@ function serialize_global_from_main(s::ClusterSerializer, sym)
     v = getfield(Main, sym)
 
     if !isbits(v)
+        get!(s.msg_glbs, sym, get(s.glbs_sent, sym, nothing))
         s.glbs_sent[sym] = (hash(sym, hash(v)), WeakRef(v))
     end
 
@@ -188,6 +195,23 @@ function cleanup_tname_glbs(s::ClusterSerializer, identifier)
 end
 
 # TODO: cleanup from s.tn_obj_sent
+
+# If a message is not sent after all, what it was to bring must not count as sent.
+function forget_msg(s::ClusterSerializer)
+    for identifier in s.msg_tnobjs
+        delete!(s.tn_obj_sent, identifier)
+        cleanup_tname_glbs(s, identifier)
+    end
+    for (sym, sent_before) in s.msg_glbs
+        if sent_before === nothing
+            delete!(s.glbs_sent, sym)
+        else
+            s.glbs_sent[sym] = sent_before
+        end
+    end
+    s.anonfunc_id = 0
+    return nothing
+end
 
 
 # Specialized serialize-deserialize implementations for CapturedException to partially

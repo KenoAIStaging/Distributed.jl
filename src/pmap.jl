@@ -116,7 +116,7 @@ function pmap(f, p::AbstractWorkerPool, c; distributed=true, batch_size=1, on_er
         end
 
         if distributed
-            f = remote(p, f)
+            f = remote_in_pmap(p, f)
         end
 
         if length(retry_delays) > 0
@@ -156,6 +156,25 @@ pmap(f, p::AbstractWorkerPool, c1, c...; kwargs...) = pmap(a->f(a...), p, zip(c1
 pmap(f, c; kwargs...) = pmap(f, CachingPool(workers()), c; kwargs...)
 pmap(f, c1, c...; kwargs...) = pmap(a->f(a...), zip(c1, c...); kwargs...)
 
+# `remote(p, f)` for the calls of one `pmap`. With a `CachingPool`, only the first call to each worker
+# looks for changed globals, because this can take much longer than the call, e.g. for a large `Dict`.
+remote_in_pmap(p::AbstractWorkerPool, f) = remote(p, f)
+function remote_in_pmap(p::CachingPool, f)
+    checked = Set{Int}()
+    return x -> begin
+        worker = take!(p)
+        try
+            c = cached_function(p, worker, f)
+            f_ref = !c.first && worker in checked ? c.ref : c
+            y = remotecall_fetch(exec_from_cache, worker, f_ref, x)
+            push!(checked, worker)
+            return y
+        finally
+            put!(p, worker)
+        end
+    end
+end
+
 function wrap_on_error(f, on_error; capture_data=false)
     return x -> begin
         try
@@ -181,10 +200,10 @@ function wrap_retry(f, retry_delays, retry_check)
 end
 
 function wrap_batch(f, p, handle_errors)
-    f = asyncmap_batch(f)
+    f = remote_in_pmap(p, asyncmap_batch(f))
     return batch -> begin
         try
-            remotecall_fetch(f, p, batch)
+            f(batch)
         catch e
             if handle_errors
                 return Any[BatchProcessingError(b, e) for b in batch]

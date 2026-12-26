@@ -71,10 +71,14 @@ const msgtypes = Any[CallWaitMsg, IdentifySocketAckMsg, IdentifySocketMsg,
                      JoinCompleteMsg, JoinPGRPMsg, RemoteDoMsg, ResultMsg,
                      CallMsg{:call}, CallMsg{:call_fetch}]
 
+set_in_result!(s::AbstractSerializer, in_result::Bool) = nothing
+set_in_result!(s::ClusterSerializer, in_result::Bool) = (s.in_result = in_result; nothing)
+
 for (idx, tname) in enumerate(msgtypes)
     exprs = Any[ :(serialize(s, o.$fld)) for fld in fieldnames(tname) ]
     @eval function serialize_msg(s::AbstractSerializer, o::$tname)
         write(s.io, UInt8($idx))
+        set_in_result!(s, $(tname === ResultMsg))
         $(exprs...)
         return nothing
     end
@@ -91,6 +95,7 @@ let msg_cases = :(@assert false "Message type index ($idx) expected to be betwee
     end
     @eval function deserialize_msg(s::AbstractSerializer)
         idx = read(s.io, UInt8)
+        set_in_result!(s, idx == $(findfirst(==(ResultMsg), msgtypes)))
         return $msg_cases
     end
 end

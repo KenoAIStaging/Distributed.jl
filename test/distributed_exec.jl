@@ -2150,6 +2150,88 @@ end
 
 wrapped_var_ser_tests()
 
+# A function that comes back in a result does not change globals that this process has defined itself.
+function eval_other(ex)
+    remotecall_fetch(Core.eval, id_other, Main, Expr(:block, ex, nothing))
+end
+global own_n = 1
+global own_v = [1]
+global own_f = ()->(own_n, own_v)
+@everywhere struct OwnGlobalsProbe
+    f
+end
+for wrap in (identity, f->(f,), OwnGlobalsProbe, f->throw(OwnGlobalsProbe(f)))
+    global own_n = 1
+    global own_v = [1]
+    go = RemoteChannel(id_other)
+    fut = remotecall((wrap, f)->(take!(go); wrap(f)), id_other, wrap, own_f)
+    global own_n = 2
+    global own_v = [2]
+    put!(go, nothing)
+    try
+        fetch(fut)
+    catch ex
+        @test (ex::RemoteException).captured.ex isa OwnGlobalsProbe
+    end
+    @test (own_n, own_v) == (2, [2])
+end
+# also if the function was made on the worker
+eval_other(:(own_n = 3; own_v = [3]; make_own_f() = ()->(own_n, own_v)))
+@test invokelatest(remotecall_fetch(()->Main.make_own_f(), id_other)) == (2, [2])
+# A call still brings the values of its caller, although a result has brought them before.
+eval_other(:(own_from_call = remotecall_fetch(()->(own_n, own_v), 1)))
+@test remotecall_fetch(()->Main.own_from_call, id_other) == (3, [3])
+# They are still globals that this process has defined.
+eval_other(:(own_n = 4; own_v = [4]))
+@test invokelatest(remotecall_fetch(()->Main.make_own_f(), id_other)) == (3, [3])
+
+# Globals that only the worker has are set here, and set again until this process assigns them.
+eval_other(:(only_n = 1; only_v = [1]; make_only_f() = ()->(only_n, only_v)))
+get_only() = invokelatest(remotecall_fetch(()->Main.make_only_f(), id_other))
+@test get_only() == (1, [1])
+eval_other(:(only_n = 2; only_v = [2]))
+@test get_only() == (2, [2])
+eval_other(:(only_n = 3; only_v[1] = 3))
+@test get_only() == (3, [3])
+global only_n = 4
+global only_v = nothing
+eval_other(:(only_n = 5; only_v = [5]))
+GC.gc()
+@test get_only() == (4, nothing)
+clear!([:only_n, :only_v], 1)
+eval_other(:(only_v = [6]))
+@test get_only() == (5, [6])
+
+# They are also set if Main has another global of this name through `using`.
+module OwnGlobalsUsing
+    export using_n
+    using_n = 1
+end
+using .OwnGlobalsUsing
+eval_other(:(using_n = 2; make_using_f() = ()->using_n))
+@test invokelatest(remotecall_fetch(()->Main.make_using_f(), id_other)) == 2
+@test OwnGlobalsUsing.using_n == 1
+
+# A worker keeps its own globals, too, but not if process 1 gives it the function.
+@everywhere own_id = myid()
+@everywhere make_id_f() = ()->own_id
+let other2 = first(p for p in workers() if p != id_other)
+    @test remotecall_fetch(p->(remotecall_fetch(make_id_f, p); getglobal(Main, :own_id)), id_other, other2) == id_other
+end
+let jobs = RemoteChannel(()->Channel{Any}(1))
+    for i in 1:3
+        global own_id = -i
+        put!(jobs, ()->own_id)
+        @test remotecall_fetch(ch->invokelatest(take!(ch)), id_other, jobs) == -i
+    end
+    # what has been sent with a result is not sent again with a call
+    global own_cnt = TestSerCnt([1])
+    put!(jobs, ()->own_cnt.v)
+    @test remotecall_fetch(ch->invokelatest(take!(ch)), id_other, jobs) == [1]
+    @test remotecall_fetch(()->own_cnt.v, id_other) == [1]
+    @test testsercnt_d[objectid(own_cnt)] == 1
+end
+
 # Test internal data structures being cleaned up upon gc.
 global ids_cleanup = fill(1., 6)
 global ids_func = ()->ids_cleanup

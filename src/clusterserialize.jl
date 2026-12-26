@@ -25,19 +25,21 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
 
     pid::Int                                     # Worker we are connected to.
     tn_obj_sent::Set{UInt64}                     # TypeName objects sent
-    glbs_sent::Dict{Symbol, Tuple{UInt64, Any, SentPart}}  # symbol -> (hash, weak reference, value)
-                                                 # For bits types: (0, the value itself, value)
+    # symbol -> (hash, weak reference, value, false if the worker may have kept its own value)
+    # For bits types: (0, the value itself, value, ...)
+    glbs_sent::Dict{Symbol, Tuple{UInt64, Any, SentPart, Bool}}
     tnobj_parts::Dict{UInt64, SentPart}          # Track globals referenced in anonymous functions.
 
     # State of the current message
+    in_result::Bool                              # Is it a ResultMsg?
     part::SentPart                               # What is being sent.
     part_starts::Vector{Tuple{Int, SentPart}}    # `counter` at each change of `part`
     glbs_checked::Set{Symbol}                    # Globals that have been checked for changes.
 
     function ClusterSerializer{I}(io::I) where I<:IO
         s = new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
-            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, Any, SentPart}}(), Dict{UInt64, SentPart}(),
-            SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}())
+            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, Any, SentPart, Bool}}(), Dict{UInt64, SentPart}(),
+            false, SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}())
         return reset_state(s)
     end
 end
@@ -194,7 +196,9 @@ end
 # a) has not been sent previously, i.e., we are seeing this binding for the first time, or,
 # b) hash value has changed or
 # c) it is bound to a different object, or
-# d) is a bits type, unless `resend_bits` is false.
+# d) is a bits type, unless `resend_bits` is false, or
+# e) this is not a result, and the value was sent with a result, so that the receiver may have kept
+#    its own (see `deserialize_global_from_main`)
 # Non-isbits values are tracked by a weak reference, as a different value can have the same hash
 # and objectid (e.g. a redefined type).
 # This checks the globals of the function itself, of functions inside of it, and of functions in the
@@ -215,10 +219,10 @@ function syms_2b_sent(s::ClusterSerializer, part::SentPart; resend_bits::Bool=tr
 
             if !(isbits(v) && resend_bits) && haskey(s.glbs_sent, sym)
                 # We have sent this binding before, see if it has changed.
-                hval, ref, value = s.glbs_sent[sym]
+                hval, ref, value, taken = s.glbs_sent[sym]
                 unchanged = isbits(v) ? ref === v :
                     ref isa WeakRef && ref.value === v && hval == hash(sym, hash(v))
-                if unchanged
+                if unchanged && (taken || s.in_result)
                     value in parts || push!(parts, value)
                     # Functions in the arguments of the call still send it.
                     isbits(v) && delete!(s.glbs_checked, sym)
@@ -235,13 +239,34 @@ function serialize_global_from_main(s::ClusterSerializer, sym)
     v = getfield(Main, sym)
 
     value = SentPart(false)
-    s.glbs_sent[sym] = isbits(v) ? (UInt64(0), v, value) : (hash(sym, hash(v)), WeakRef(v), value)
+    taken = !s.in_result || myid() == 1
+    s.glbs_sent[sym] = isbits(v) ? (UInt64(0), v, value, taken) :
+        (hash(sym, hash(v)), WeakRef(v), value, taken)
 
     serialize(s, isconst(Main, sym))
     prev = switch_part(s, value)
     serialize(s, v)
     switch_part(s, prev)
     nothing
+end
+
+# Globals of `Main` that exist here because another process sent them, with the value that it sent.
+const received_globals = Dict{Symbol, Any}()
+const received_globals_lock = ReentrantLock()
+
+function note_received_global(sym::Symbol, @nospecialize(v))
+    @lock received_globals_lock received_globals[sym] = isbits(v) ? Some(v) : WeakRef(v)
+    return nothing
+end
+
+# Has this process defined the global `sym` of `Main` itself, or assigned it after it was received?
+function is_own_global(sym::Symbol)
+    isdefined(Main, sym) || return false
+    # `Main` only has the name through `using`, which does not stop it from defining the global.
+    Base.is_some_implicit(Base.binding_kind(Main, sym)) && return false
+    v = getglobal(Main, sym)
+    received = @lock received_globals_lock get(received_globals, sym, nothing)
+    return isbits(v) ? received !== Some(v) : !(received isa WeakRef && received.value === v)
 end
 
 function deserialize_global_from_main(s::ClusterSerializer, sym)
@@ -258,6 +283,14 @@ function deserialize_global_from_main(s::ClusterSerializer, sym)
             return nothing
         end
     end
+    # invokelatest: the variable may have been defined after this message began to arrive.
+    is_own = invokelatest(is_own_global, sym)
+    # A function in a call runs here with the globals of the caller. But a function that comes back in
+    # a result must not change the variables of the process that made the call. If a worker gets a
+    # function from process 1, e.g. out of a channel, it does not come back: it goes to the worker.
+    if is_own && s.in_result && worker_id_from_socket(s.io) != 1
+        return nothing
+    end
     if sym_isconst
         # Note that the post-lowering const form is not allowed in value
         # position, so there needs to be a dummy `nothing` argument to drop the
@@ -268,6 +301,7 @@ function deserialize_global_from_main(s::ClusterSerializer, sym)
     else
         Core.eval(Main, Expr(:global, sym))
         invokelatest(setglobal!, Main, sym, v)
+        is_own || note_received_global(sym, v)
     end
     return nothing
 end
@@ -355,7 +389,14 @@ clear!(sym::Symbol, pids=workers(); mod=Main) = clear!([sym], pids; mod=mod)
 clear!(syms, pid::Int; mod=Main) = clear!(syms, [pid]; mod=mod)
 
 clear_impl!(syms, mod::Module) = foreach(x->clear_impl!(x,mod), syms)
-clear_impl!(sym::Symbol, mod::Module) = isdefined(mod, sym) && @eval(mod, global $sym = nothing)
+function clear_impl!(sym::Symbol, mod::Module)
+    if isdefined(mod, sym)
+        @eval(mod, global $sym = nothing)
+        # `nothing` is not a value to keep if a result brings this global again.
+        mod === Main && note_received_global(sym, nothing)
+    end
+    return nothing
+end
 
 # Drop the record of what was sent to process `p` for the globals `syms` of `Main`, so that
 # `syms_2b_sent` lists them again.

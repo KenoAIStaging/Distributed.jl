@@ -1722,6 +1722,77 @@ for i in 1:2
     @test remotecall_fetch(x->sum(y->y*inner_c, x), id_other, [1, 2]) == 6
 end
 
+# Changed globals are resent if only a function in the unchanged value of another global uses them.
+global stored_v = 1
+global stored_vec = Function[y->y*stored_v]
+global stored_dict = Dict("a"=>x->sum(y->stored_vec[1](y), x))
+stored_glbs() = remotecall_fetch(x->stored_dict["a"](x), id_other, [1, 2])
+@test stored_glbs() == 3
+stored_v = 10
+@test stored_glbs() == 30
+stored_v = [20]
+stored_vec[1] = y->y*stored_v[1]
+@test stored_glbs() == 60
+stored_v[1] = 30
+@test stored_glbs() == 90
+
+# The same if some of the value, or of its type, was in the message before, so that only a
+# back-reference to it is sent: here arrays, the type of a closure, and that of an array element.
+stored_v = 1
+make_stored(a) = y->y*stored_v + a[1]
+global stored_a1 = Any[y->y*stored_v]
+global stored_a2 = (stored_a1, "")
+global stored_b1 = make_stored([1])
+global stored_b2 = make_stored([2])
+global stored_c1 = [(1, make_stored(3))]
+global stored_c2 = [(2, make_stored(4))]
+global stored_c3 = (stored_c1, "")
+@test remotecall_fetch(id_other, 1) do x
+    (stored_a1[1](x), stored_b1(x), stored_c1[1][2](x)),
+    (stored_a2[1][1](x), stored_b2(x), stored_c2[1][2](x), stored_c3[1][1][2](x))
+end == ((1, 2, 4), (1, 3, 5, 4))
+stored_v = 10
+@test remotecall_fetch(x->stored_a2[1][1](x), id_other, 1) == 10
+stored_v = 20
+@test remotecall_fetch(x->stored_b2(x), id_other, 1) == 22
+stored_v = 30
+@test remotecall_fetch(x->stored_c2[1][2](x), id_other, 1) == 34
+stored_v = 40
+@test remotecall_fetch(x->stored_c3[1][1][2](x), id_other, 1) == 43
+
+# The value was in the message before the function that uses the global.
+global stored_arg = Any[y->y*stored_v]
+@test remotecall_fetch((a, f)->f(1), id_other, stored_arg, x->stored_arg[1](x)) == 40
+stored_v = 50
+@test remotecall_fetch(x->stored_arg[1](x), id_other, 1) == 50
+
+# A global that a function does not use is not sent with it.
+global stored_n = 1
+global stored_two = Any[y->y + stored_n, y->y]
+@test remotecall_fetch(x->stored_two[1](x) + stored_two[2](x), id_other, 1) == 3
+@test remotecall_fetch(Core.eval, id_other, Main, :(global stored_n = 5)) == 5
+@test remotecall_fetch(stored_two[2], id_other, 1) == 1
+@test remotecall_fetch(Core.eval, id_other, Main, :stored_n) == 5
+
+# Unchanged globals are still sent only once.
+global stored_tsc = TestSerCnt(zeros(10))
+global stored_cnt = TestSerCnt(Any[()->sum(stored_tsc.v)])
+for i in 1:5
+    @test remotecall_fetch(()->stored_cnt.v[1](), id_other) == 0
+end
+@test testsercnt_d[objectid(stored_tsc)] == 1
+@test testsercnt_d[objectid(stored_cnt)] == 1
+
+# A bits value is sent with each message, but only once.
+global stored_bits = 0x0123456789abcdef
+let s = Distributed.ClusterSerializer(IOBuffer())
+    for i in 1:2
+        Distributed.reset_state(s)
+        serialize(s, (()->stored_bits, ()->stored_bits + 1))
+        @test length(findall(reinterpret(UInt8, [stored_bits]), take!(s.io))) == 1
+    end
+end
+
 # consts
 const c1 = fill(1., 10)
 @test remotecall_fetch(()->c1, id_other) == c1
@@ -1762,7 +1833,7 @@ global ids_func = ()->ids_cleanup
 clust_ser = (Distributed.worker_from_id(id_other)).w_serializer
 @test remotecall_fetch(ids_func, id_other) == ids_cleanup
 
-# TODO Add test for cleanup from `clust_ser.glbs_in_tnobj`
+# TODO Add test for cleanup from `clust_ser.tnobj_parts`
 
 # reported github issues - Mostly tests with globals and various distributed macros
 #2669, #5390

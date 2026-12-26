@@ -167,7 +167,9 @@ end
 function deserialize_global_from_main(s::ClusterSerializer, sym)
     sym_isconst = deserialize(s)
     v = deserialize(s)
-    if isdefined(Main, sym) && (sym_isconst || isconst(Main, sym))
+    # A name that Main only has through `using`, such as an export of Base, can be redefined.
+    if isdefined(Main, sym) && (sym_isconst || isconst(Main, sym)) &&
+            !Base.is_some_implicit(Base.binding_kind(Main, sym))
         if isequal(getfield(Main, sym), v)
             # same value; ok
             return nothing

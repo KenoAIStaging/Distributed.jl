@@ -103,9 +103,12 @@ end
 @enum WorkerState W_CREATED W_CONNECTED W_TERMINATING W_TERMINATED W_UNKNOWN_STATE
 mutable struct Worker
     id::Int
-    msg_lock::ReentrantLock # guards `del_msgs`, `add_msgs`, and `gcflag`
+    msg_lock::ReentrantLock # guards `del_msgs`, `add_msgs`, `gcflag`, and the next two
     del_msgs::Array{Any,1} # XXX: Could del_msgs and add_msgs be Channels?
     add_msgs::Array{Any,1}
+    # Numbers of messages that could not be read, until the next message is sent, see `handle_unread`:
+    unread_here::Vector{Int}  # from `id`
+    unread_there::Vector{Int} # to `id`
     @atomic gcflag::Bool
     # `state` changes are published via the module-global `worker_state_cond`;
     # wait on that (re-checking this atomic) rather than a per-worker condition
@@ -147,7 +150,7 @@ mutable struct Worker
         if haskey(map_pid_wrkr, id)
             return map_pid_wrkr[id]
         end
-        w=new(id, ReentrantLock(), [], [], false, W_CREATED, time(), conn_func,
+        w=new(id, ReentrantLock(), [], [], Int[], Int[], false, W_CREATED, time(), conn_func,
               ReentrantLock(), nothing)
         w.initialized = Event()
         register_worker(w)

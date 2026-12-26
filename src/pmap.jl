@@ -160,14 +160,14 @@ pmap(f, c1, c...; kwargs...) = pmap(a->f(a...), zip(c1, c...); kwargs...)
 # looks for changed globals, because this can take much longer than the call, e.g. for a large `Dict`.
 remote_in_pmap(p::AbstractWorkerPool, f) = remote(p, f)
 function remote_in_pmap(p::CachingPool, f)
-    checked = Set{Int}()
+    checked = Base.IdSet{CachedFunction}()
     return x -> begin
         worker = take!(p)
         try
             c = cached_function(p, worker, f)
-            f_ref = c.sent && worker in checked ? c.ref : c
+            f_ref = c in checked && worker != myid() ? c.ref : c
             y = remotecall_fetch(exec_from_cache, worker, f_ref, x)
-            push!(checked, worker)
+            push!(checked, c)
             return y
         finally
             put!(p, worker)

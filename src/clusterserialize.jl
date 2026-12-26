@@ -17,6 +17,8 @@ struct SentPart
 end
 SentPart(isfunction::Bool) = SentPart(isfunction, Symbol[], SentPart[])
 
+const SentGlobal = Tuple{UInt64, Any, SentPart, Bool, Int}
+
 mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
     io::I
     counter::Int
@@ -24,13 +26,16 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
     pending_refs::Vector{Int}
 
     pid::Int                                     # Worker we are connected to.
-    tn_obj_sent::Set{UInt64}                     # TypeName objects sent
-    # symbol -> (hash, weak reference, value, false if the worker may have kept its own value)
+    # What has been sent, with the number of the last message that brought it, see `forget_unread`.
+    tn_obj_sent::Dict{UInt64, Int}               # TypeName objects
+    cached_sent::WeakKeyDict{Any, Int}           # `CachedFunction`s
+    # symbol -> (hash, weak reference, value, false if the worker may have kept its own value, message)
     # For bits types: (0, the value itself, value, ...)
-    glbs_sent::Dict{Symbol, Tuple{UInt64, Any, SentPart, Bool}}
+    glbs_sent::Dict{Symbol, SentGlobal}
     tnobj_parts::Dict{UInt64, SentPart}          # Track globals referenced in anonymous functions.
 
     # State of the current message
+    msg_number::Int                              # The first one on a connection is 1, on both ends.
     in_result::Bool                              # Is it a ResultMsg?
     part::SentPart                               # What is being sent.
     part_starts::Vector{Tuple{Int, SentPart}}    # `counter` at each change of `part`
@@ -38,15 +43,15 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
 
     # What the current message changes in the fields above, for `forget_msg`.
     msg_tnobjs::Vector{UInt64}                   # TypeName objects that it sends whole
-    msg_cached::Vector{Any}                      # `CachedFunction`s that it sends whole
-    # entries of glbs_sent before it
-    msg_glbs::Dict{Symbol, Union{Nothing, Tuple{UInt64, Any, SentPart, Bool}}}
+    msg_glbs::Dict{Symbol, Union{Nothing, SentGlobal}}  # entries of glbs_sent before it
+
+    msg_objects::Vector{UInt64}                  # What it has added to `known_object_data`.
 
     function ClusterSerializer{I}(io::I) where I<:IO
         s = new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
-            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, Any, SentPart, Bool}}(), Dict{UInt64, SentPart}(),
-            false, SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}(),
-            UInt64[], Any[], Dict{Symbol, Union{Nothing, Tuple{UInt64, Any, SentPart, Bool}}}())
+            Dict{UInt64, Int}(), WeakKeyDict{Any, Int}(), Dict{Symbol, SentGlobal}(), Dict{UInt64, SentPart}(),
+            1, false, SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}(),
+            UInt64[], Dict{Symbol, Union{Nothing, SentGlobal}}(), UInt64[])
         return reset_state(s)
     end
 end
@@ -56,6 +61,7 @@ function reset_state(s::ClusterSerializer)
     invoke(reset_state, Tuple{AbstractSerializer}, s)
     empty!(s.part_starts)
     empty!(s.glbs_checked)
+    empty!(s.msg_objects)
     switch_part(s, SentPart(false))
     return s
 end
@@ -88,6 +94,7 @@ end
 
 function remember_object(s::ClusterSerializer, @nospecialize(o), n::UInt64)
     @lock object_numbers_lock begin
+        haskey(known_object_data, n) || push!(s.msg_objects, n)
         known_object_data[n] = o
         if isa(o, Core.TypeName) && !haskey(object_numbers, o)
             # set up reverse mapping for serialize
@@ -101,11 +108,22 @@ function deserialize(s::ClusterSerializer, ::Type{Core.TypeName})
     full_body_sent = deserialize(s)
     number = read(s.io, UInt64)
     if !full_body_sent
-        tn = lookup_object_number(s, number)::Core.TypeName
+        tn = lookup_object_number(s, number)
+        tn === nothing && error("the code of a function in this message was in an earlier one, " *
+                                "which could not be read")
+        tn = tn::Core.TypeName
         remember_object(s, tn, number)
         deserialize_cycle(s, tn)
     else
-        tn = deserialize_typename(s, number)
+        nknown = length(s.msg_objects)
+        tn = try
+            deserialize_typename(s, number)
+        catch
+            # It is incomplete, so don't take it for the type when it is sent again.
+            incomplete = splice!(s.msg_objects, nknown+1:length(s.msg_objects))
+            @lock object_numbers_lock foreach(n->delete!(known_object_data, n), incomplete)
+            rethrow()
+        end
     end
 
     # retrieve arrays of global syms sent if any and deserialize them all.
@@ -163,7 +181,7 @@ function serialize(s::ClusterSerializer, t::Core.TypeName)
     serialize_cycle(s, t) && return
     writetag(s.io, TYPENAME_TAG)
 
-    send_whole = !(identifier in s.tn_obj_sent)
+    send_whole = !haskey(s.tn_obj_sent, identifier)
     serialize(s, send_whole)
     write(s.io, identifier)
     if send_whole
@@ -174,7 +192,7 @@ function serialize(s::ClusterSerializer, t::Core.TypeName)
         prev = switch_part(s, part)
         serialize_typename(s, t)
         switch_part(s, prev)
-        push!(s.tn_obj_sent, identifier)
+        s.tn_obj_sent[identifier] = s.msg_number
         finalizer(t) do x
             cleanup_tname_part(s, identifier)
         end
@@ -227,7 +245,7 @@ function syms_2b_sent(s::ClusterSerializer, part::SentPart; resend_bits::Bool=tr
 
             if !(isbits(v) && resend_bits) && haskey(s.glbs_sent, sym)
                 # We have sent this binding before, see if it has changed.
-                hval, ref, value, taken = s.glbs_sent[sym]
+                hval, ref, value, taken, _ = s.glbs_sent[sym]
                 unchanged = isbits(v) ? ref === v :
                     ref isa WeakRef && ref.value === v && hval == hash(sym, hash(v))
                 if unchanged && (taken || s.in_result)
@@ -249,8 +267,8 @@ function serialize_global_from_main(s::ClusterSerializer, sym)
     value = SentPart(false)
     taken = !s.in_result || myid() == 1
     get!(s.msg_glbs, sym, get(s.glbs_sent, sym, nothing))
-    s.glbs_sent[sym] = isbits(v) ? (UInt64(0), v, value, taken) :
-        (hash(sym, hash(v)), WeakRef(v), value, taken)
+    s.glbs_sent[sym] = isbits(v) ? (UInt64(0), v, value, taken, s.msg_number) :
+        (hash(sym, hash(v)), WeakRef(v), value, taken, s.msg_number)
 
     serialize(s, isconst(Main, sym))
     prev = switch_part(s, value)
@@ -327,9 +345,7 @@ function forget_msg(s::ClusterSerializer)
         delete!(s.tn_obj_sent, identifier)
         cleanup_tname_part(s, identifier)
     end
-    for c in s.msg_cached
-        c.sent = false
-    end
+    filter!(((_, number),)->number != s.msg_number, s.cached_sent)
     for (sym, sent_before) in s.msg_glbs
         if sent_before === nothing
             delete!(s.glbs_sent, sym)
@@ -340,6 +356,16 @@ function forget_msg(s::ClusterSerializer)
     return nothing
 end
 
+# The same for messages that have been sent, but that the receiver could not read. It may have got a
+# part of them, so the values that it had before are not on record any more.
+function forget_unread(s::ClusterSerializer, numbers)
+    isempty(numbers) && return nothing
+    numbers = Set{Int}(numbers)
+    filter!(((_, number),)->!(number in numbers), s.tn_obj_sent)
+    filter!(((_, number),)->!(number in numbers), s.cached_sent)
+    filter!(((_, sent),)->!(last(sent) in numbers), s.glbs_sent)
+    return nothing
+end
 
 # Specialized serialize-deserialize implementations for CapturedException to partially
 # recover from any deserialization errors in `CapturedException.ex`

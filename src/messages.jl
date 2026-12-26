@@ -9,6 +9,10 @@ abstract type AbstractMsg end
 #  1) A header of type MsgHeader is serialized to the stream (via `serialize`).
 #  2) A message of type AbstractMsg is then serialized.
 #  3) Finally, a fixed boundary of 10 bytes is written.
+#
+# A process that cannot read a message skips it, with an error for the caller if the header names one.
+# This includes types of messages that it does not know. So a new type can be added to the end of
+# `msgtypes`, if older versions of Distributed can do without it.
 
 # Message header stored separately from body to be able to send back errors if
 # a deserialization error occurs when reading the message body.
@@ -41,6 +45,10 @@ end
 struct ResultMsg <: AbstractMsg
     value::Any
 end
+# The process that gets this message has sent messages that could not be read, see `handle_unread`.
+struct UnreadMsg <: AbstractMsg
+    numbers::Vector{Int}
+end
 
 
 # Worker initialization messages
@@ -69,7 +77,7 @@ end
 
 const msgtypes = Any[CallWaitMsg, IdentifySocketAckMsg, IdentifySocketMsg,
                      JoinCompleteMsg, JoinPGRPMsg, RemoteDoMsg, ResultMsg,
-                     CallMsg{:call}, CallMsg{:call_fetch}]
+                     CallMsg{:call}, CallMsg{:call_fetch}, UnreadMsg]
 
 set_in_result!(s::AbstractSerializer, in_result::Bool) = nothing
 set_in_result!(s::ClusterSerializer, in_result::Bool) = (s.in_result = in_result; nothing)
@@ -231,7 +239,6 @@ end
 function serialize_to_parts(serializer::ClusterSerializer, header, msg)
     buffer = serializer.io::MsgBuffer
     empty!(serializer.msg_tnobjs)
-    empty!(serializer.msg_cached)
     empty!(serializer.msg_glbs)
     try
         write_msg(buffer, serializer, header, msg)
@@ -241,6 +248,7 @@ function serialize_to_parts(serializer::ClusterSerializer, header, msg)
         forget_msg(serializer)
         rethrow()
     end
+    serializer.msg_number += 1
     return take_parts!(buffer)
 end
 
@@ -292,19 +300,39 @@ function send_msg_(w::Worker, header, msg, now::Bool)
             end
             @atomic w.pending_send = nothing
         end
-        parts = serialize_to_parts(w.w_serializer, header, msg)
-        if now
-            # The task that sends a result is only there for this, so nothing but its scope could
-            # interrupt it. Don't wait for another task here: if `synctake` is a lock, as for stores
-            # that are not a `Channel`, then the later it is unlocked, the more likely the next
-            # `take_ref` locks it before `put_ref` does, and both hang.
-            Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
-                write_parts(w.w_stream, parts)
-            end
-        else
-            write_parts_in_task(w, parts)
-            w.gcflag && flush_gc_msgs(w)
-        end
+        handle_unread(w, now)
+        msg === nothing && return nothing
+        send_parts(w, serialize_to_parts(w.w_serializer, header, msg), now)
+        !now && w.gcflag && flush_gc_msgs(w)
+    end
+    return nothing
+end
+
+function send_parts(w::Worker, parts::Vector{Vector}, now::Bool)
+    now || return write_parts_in_task(w, parts)
+    # The task that sends a result is only there for this, so nothing but its scope could
+    # interrupt it. Don't wait for another task here: if `synctake` is a lock, as for stores
+    # that are not a `Channel`, then the later it is unlocked, the more likely the next
+    # `take_ref` locks it before `put_ref` does, and both hang.
+    Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+        write_parts(w.w_stream, parts)
+    end
+    return nothing
+end
+
+# If a process cannot read a message, what the message was to bring must not count as sent. It tells the
+# sender before it sends anything else. So when a caller gets the error, or any later answer, its next
+# message brings all of that again.
+function handle_unread(w::Worker, now::Bool)
+    here, there = @lock w.msg_lock begin
+        isempty(w.unread_here) && isempty(w.unread_there) && return nothing
+        copy(w.unread_here), splice!(w.unread_there, 1:length(w.unread_there))
+    end
+    forget_unread(w.w_serializer, there)
+    if !isempty(here)
+        parts = serialize_to_parts(w.w_serializer, MsgHeader(), UnreadMsg(here))
+        @lock w.msg_lock deleteat!(w.unread_here, 1:length(here))
+        send_parts(w, parts, now)
     end
     return nothing
 end

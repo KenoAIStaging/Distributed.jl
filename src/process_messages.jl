@@ -268,6 +268,7 @@ function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
         end
 
         while true
+            serializer.msg_number += 1
             reset_state(serializer)
             header = deserialize_hdr_raw(r_stream)
             # println("header: ", header)
@@ -295,18 +296,30 @@ function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
                 # data to be returned. Wrap this exception in a RemoteException.
                 remote_err = RemoteException(myid(), CapturedException(e, catch_backtrace()))
                 # println("Deserialization error. ", remote_err)
+                # `send_msg_` tells the sender, before it sends the error to the caller.
+                w = get(map_sock_wrkr, r_stream, nothing)
+                w isa Worker && @lock w.msg_lock push!(w.unread_here, serializer.msg_number)
                 if !null_id(header.response_oid)
                     ref = lookup_ref(header.response_oid)
                     put!(ref, remote_err)
                 end
                 if !null_id(header.notify_oid)
                     deliver_result(w_stream, :call_fetch, header.notify_oid, remote_err)
+                elseif w isa Worker
+                    # Nothing else may be sent for a long time. Don't wait here: the other process
+                    # may not read before this task does.
+                    @async try
+                        send_msg_now(w, MsgHeader(), nothing)
+                    catch
+                        # The connection is broken. This loop finds out when it reads on.
+                    end
                 end
                 continue
             end
             readbytes!(r_stream, boundary, length(MSG_BOUNDARY))
 
             # println("got msg: ", typeof(msg))
+            cache_function(msg)
             handle_msg(msg, header, r_stream, w_stream, version)
         end
     catch e
@@ -417,6 +430,12 @@ end
 
 function handle_msg(msg::ResultMsg, header, r_stream, w_stream, version)
     put!(lookup_ref(header.response_oid), msg.value)
+end
+
+function handle_msg(msg::UnreadMsg, header, r_stream, w_stream, version)
+    w = get(map_sock_wrkr, r_stream, nothing)
+    w isa Worker && @lock w.msg_lock append!(w.unread_there, msg.numbers)
+    return nothing
 end
 
 function handle_msg(msg::IdentifySocketMsg, header, r_stream, w_stream, version)

@@ -1405,18 +1405,150 @@ let bad = NotSerializable()
     @test_throws "not serializable" remotecall_fetch(f, pool, bad)
     @test remotecall_fetch(f, pool, 1) == (2, 1)
 
-    # and the function of the first call through a CachingPool
+    # and the function of the first call through a CachingPool, also if that was interrupted
     f = x->(:unsent, x)
     @test_throws "not serializable" remotecall_fetch(f, pool, bad)
-    call = @async remotecall_fetch(f, pool, 1)
+    g = x->(:interrupted, x)
+    source = Base.CancellationTokenSource()
+    Base.cancel!(source)
+    Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+        @test_throws Base.CancellationRequest remotecall_fetch(g, pool, 1)
+    end
+    call = @async (remotecall_fetch(f, pool, 1), remotecall_fetch(g, pool, 1))
     @test timedwait(()->istaskdone(call), 60) === :ok
-    @test istaskdone(call) && fetch(call) == (:unsent, 1)
+    @test istaskdone(call) && fetch(call) == ((:unsent, 1), (:interrupted, 1))
 
     # the error is in the code of a function
     f = @eval ()->(unsent_v1, $bad)
     @test_throws "not serializable" remotecall_fetch(f, wrkr1)
     @test remotecall_fetch(()->sum(unsent_v1), wrkr1) == 7
 end
+
+# A message that the other process cannot read, here because of a type that only the sender has: what
+# was in it doesn't count as sent, and the next message brings it again.
+let n = 0, new_pool = ()->CachingPool([wrkr1])
+    # Return an object of a new type, and a function that defines the type on a worker, too.
+    function only_here()
+        name = Symbol(:OnlyHere, n += 1)
+        def = :(struct $name; x::Int; end)
+        Core.eval(Main, def)
+        return Core.eval(Main, :($name(1))), ()->remotecall_wait(Core.eval, wrkr1, Main, def)
+    end
+    function in_time(f)
+        task = @async try f() catch ex; ex end
+        @test timedwait(()->istaskdone(task), 60) === :ok
+        return istaskdone(task) ? fetch(task) : nothing
+    end
+    test_read(f, result) = @test in_time(f) == result
+    function test_unread(f, msg="OnlyHere$n")
+        ex = in_time(f)
+        @test ex isa RemoteException && occursin(msg, sprint(showerror, ex))
+    end
+
+    for call in (remotecall_fetch, fetch∘remotecall, fetch∘remotecall_wait), target in (()->wrkr1, new_pool)
+        # captured by the function
+        w = target()
+        v, define = only_here()
+        f = let v = v; x->(v.x, x); end
+        test_unread(()->call(f, w, 1))
+        test_unread(()->call(f, w, 1))
+        define()
+        test_read(()->call(f, w, 1), (1, 1))
+
+        # in a global
+        w = target()
+        global unread_v = 0
+        f = x->(unread_v, x)
+        test_read(()->call(f, w, 1), (0, 1))
+        v, define = only_here()
+        global unread_v = [v]
+        test_unread(()->call(f, w, 1))
+        test_unread(()->call(f, w, 1))
+        define()
+        test_read(()->call(f, w, 1), ([v], 1))
+
+        # in the code of the function
+        w = target()
+        v, define = only_here()
+        f = @eval (x::$(typeof(v)))->(y->y + x.x)(1)
+        test_unread(()->call(f, w, v))
+        define()
+        test_read(()->call(f, w, v), 2)
+
+        # in the arguments
+        w = target()
+        v, define = only_here()
+        f = x->(unread_v, x)
+        global unread_v = [2]
+        test_unread(()->call(f, w, v))
+        test_read(()->call(f, w, 1), ([2], 1))
+    end
+
+    # in the type of a function object. Because of the `#` in its name, all of the type is sent.
+    v, define = only_here()
+    name = Symbol("#OnlyHere")
+    f = @eval begin
+        struct $name <: Function
+            v::$(typeof(v))
+        end
+        (f::$name)(x) = (f.v.x, x)
+        $name($v)
+    end
+    test_unread(()->remotecall_fetch(f, wrkr1, 1))
+    define()
+    test_read(()->remotecall_fetch(f, wrkr1, 1), (1, 1))
+
+    # each attempt of `pmap` gets the error
+    v, define = only_here()
+    f = let v = v; x->v.x + x; end
+    attempts = 0
+    check = (state, ex)->(attempts += 1; attempts == 2 && define(); ex isa UndefVarError)
+    test_read(()->pmap(f, new_pool(), 1:3; retry_delays=[0.01, 0.01], retry_check=check), 2:4)
+    @test attempts == 2
+
+    # calls without an answer
+    global unread_v = 0
+    f = x->(unread_v, x)
+    @test remotecall_fetch(f, wrkr1, 1) == (0, 1)
+    v, define = only_here()
+    global unread_v = [v]
+    remote_do(f, wrkr1, 1)
+    @test remotecall_fetch(+, wrkr1, 40, 2) == 42
+    test_unread(()->remotecall_fetch(f, wrkr1, 1))
+
+    # A call that was sent before this process heard of the error doesn't wait for the function.
+    v, define = only_here()
+    f = let v = v; x->(v.x, x); end
+    worker = Distributed.worker_from_id(wrkr1)
+    pool = new_pool()
+    ref = @lock worker.msg_lock begin # the task that reads the messages from the worker needs it
+        remote_do(f, pool, 1)
+        remotecall(f, pool, 1)
+    end
+    test_unread(()->fetch(ref), "not on process $wrkr1")
+    define()
+    test_read(()->remotecall_fetch(f, pool, 1), (1, 1))
+
+    # results
+    in_worker(ex) = remotecall_wait(Core.eval, wrkr1, Main, ex)
+    def = :(struct OnlyThere; x::Int; end)
+    in_worker(def)
+    in_worker(:(unread_v = 0; unread_f = ()->unread_v))
+    get_f() = remotecall_fetch(Core.eval, wrkr1, Main, :unread_f)
+    f = get_f()
+    in_worker(:(unread_v = [OnlyThere(1)]))
+    test_unread(get_f, "OnlyThere")
+    test_unread(get_f, "OnlyThere")
+    Core.eval(Main, def)
+    @test f === get_f()
+    @test invokelatest(f)[1].x == 1
+end
+
+# Messages of a type that the other process doesn't know are skipped.
+struct UnknownMsg <: Distributed.AbstractMsg end
+Distributed.serialize_msg(s::Serialization.AbstractSerializer, ::UnknownMsg) = write(s.io, 0xff)
+Distributed.send_msg(Distributed.worker_from_id(wrkr1), Distributed.MsgHeader(), UnknownMsg())
+@test remotecall_fetch(+, wrkr1, 40, 2) == 42
 
 # A result that cannot be serialized: the caller gets an error, and the worker goes on.
 let running_task = ()->(t = @async sleep(60); yield(); t), pid = remotecall_fetch(getpid, wrkr1)

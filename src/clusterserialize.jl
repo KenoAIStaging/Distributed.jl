@@ -18,11 +18,13 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
     glbs_sent::Dict{Symbol, Tuple{UInt64, WeakRef}}  # symbol -> (hash, weak reference)
     glbs_in_tnobj::Dict{UInt64, Vector{Symbol}}  # Track globals referenced in
                                                  # anonymous functions.
+    tnobjs_in_tnobj::Dict{UInt64, Vector{UInt64}}  # Track other anonymous functions inside of them.
     anonfunc_id::UInt64
 
     function ClusterSerializer{I}(io::I) where I<:IO
         new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
-            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, WeakRef}}(), Dict{UInt64, Vector{Symbol}}(), 0)
+            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, WeakRef}}(), Dict{UInt64, Vector{Symbol}}(),
+            Dict{UInt64, Vector{UInt64}}(), 0)
     end
 end
 ClusterSerializer(io::IO) = ClusterSerializer{typeof(io)}(io)
@@ -74,32 +76,51 @@ function deserialize(s::ClusterSerializer, ::Type{Core.TypeName})
 end
 
 function serialize(s::ClusterSerializer, t::Core.TypeName)
+    identifier = object_number(s, t)
+    if s.anonfunc_id != 0
+        inner_ids = get!(s.tnobjs_in_tnobj, s.anonfunc_id, UInt64[])
+        identifier in inner_ids || push!(inner_ids, identifier)
+    end
     serialize_cycle(s, t) && return
     writetag(s.io, TYPENAME_TAG)
 
-    identifier = object_number(s, t)
     send_whole = !(identifier in s.tn_obj_sent)
     serialize(s, send_whole)
     write(s.io, identifier)
     if send_whole
-        # Track globals referenced in this anonymous function.
-        # This information is used to resend modified globals when we
+        # Track globals referenced in this anonymous function, and other anonymous functions
+        # inside of it. This information is used to resend modified globals when we
         # only send the identifier.
         prev = s.anonfunc_id
         s.anonfunc_id = identifier
-        serialize_typename(s, t)
-        s.anonfunc_id = prev
+        try
+            serialize_typename(s, t)
+        finally
+            s.anonfunc_id = prev
+        end
         push!(s.tn_obj_sent, identifier)
         finalizer(t) do x
-            cleanup_tname_glbs(s, identifier)
+            cleanup_tname_refs(s, identifier)
         end
     end
 
-    # Send global refs if required.
-    syms = syms_2b_sent(s, identifier)
+    # Send global refs if required. With the whole function, those inside of it have been sent, too,
+    # each with its own globals. With the identifier alone, it has to be done for them here.
+    syms = syms_2b_sent(s, send_whole ? UInt64[identifier] : with_inner_tnobjs(s, identifier))
     serialize(s, syms)
     foreach(sym->serialize_global_from_main(s, sym), syms)
     nothing
+end
+
+# The identifiers of an anonymous function and of all those inside of it, at any depth.
+function with_inner_tnobjs(s::ClusterSerializer, identifier::UInt64)
+    ids = UInt64[identifier]
+    for id in ids # grows in the loop
+        for inner_id in get(s.tnobjs_in_tnobj, id, UInt64[])
+            inner_id in ids || push!(ids, inner_id)
+        end
+    end
+    return ids
 end
 
 function serialize(s::ClusterSerializer, g::GlobalRef)
@@ -123,10 +144,9 @@ end
 # d) is a bits type
 # Non-isbits values are tracked by a weak reference, as a different value can have the same hash
 # and objectid (e.g. a redefined type).
-function syms_2b_sent(s::ClusterSerializer, identifier)
+function syms_2b_sent(s::ClusterSerializer, identifiers)
     lst = Symbol[]
-    check_syms = get(s.glbs_in_tnobj, identifier, Symbol[])
-    for sym in check_syms
+    for identifier in identifiers, sym in get(s.glbs_in_tnobj, identifier, Symbol[])
         v = getfield(Main, sym)
 
         if isbits(v)
@@ -183,8 +203,9 @@ function deserialize_global_from_main(s::ClusterSerializer, sym)
     return nothing
 end
 
-function cleanup_tname_glbs(s::ClusterSerializer, identifier)
+function cleanup_tname_refs(s::ClusterSerializer, identifier)
     delete!(s.glbs_in_tnobj, identifier)
+    delete!(s.tnobjs_in_tnobj, identifier)
 end
 
 # TODO: cleanup from s.tn_obj_sent

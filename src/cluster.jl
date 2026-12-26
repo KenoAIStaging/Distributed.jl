@@ -1209,56 +1209,73 @@ function rmprocs(pids...; waitfor=typemax(Int))
     end
 end
 
+# A worker that is being removed, and the task that runs `kill` for it, or `nothing` if somebody else
+# has called `kill`
+const RemovedWorker = Tuple{Worker, Union{Task, Nothing}}
+
 function _rmprocs(pids, waitfor)
     lock(worker_lock)
     try
-        rmprocset = Tuple{Worker, Task}[]
+        rmprocset = RemovedWorker[]
         for p in pids
             if p == 1
                 @warn "rmprocs: process 1 not removed"
             else
                 if haskey(map_pid_wrkr, p)
                     w = map_pid_wrkr[p]::Worker
-                    set_worker_state(w, W_TERMINATING)
-                    # `kill` sends a message, which has to wait for the one that is being sent to `w`.
-                    # That one is never complete if `w` is busy and doesn't read, so don't wait here.
-                    # An interrupt ends only the wait below, since `w` can't be used any more.
-                    killing = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
-                        @async kill(w.manager, p, w.config)
-                    end
-                    @async begin
-                        wait(killing; throw=false)
-                        @lock worker_state_cond notify(worker_state_cond; all=true)
-                    end
-                    push!(rmprocset, (w, killing))
+                    push!(rmprocset, (w, start_kill(w)))
                 end
             end
         end
-
-        # `waitfor == typemax(Int)` means wait indefinitely; otherwise bound the
-        # total wait across all workers by a single shared deadline
-        deadline = waitfor == typemax(Int) ? Inf : time_ns() + waitfor * 1e9
-        for (w, killing) in rmprocset
-            @lock worker_state_cond begin
-                while !(istaskdone(killing) && (istaskfailed(killing) || (@atomic w.state) === W_TERMINATED))
-                    wait_or_deadline(worker_state_cond, deadline) || break
-                end
-            end
-        end
-        for (w, killing) in rmprocset
-            # not an error if `w` exited before `kill` ran
-            if istaskfailed(killing) && killing.result !== ProcessExitedException(w.id)
-                throw(killing.result)
-            end
-        end
-
-        unremoved = [w.id for (w, _) in rmprocset if (@atomic w.state) !== W_TERMINATED]
-        if length(unremoved) > 0
-            estr = string("rmprocs: pids ", unremoved, " not terminated after ", waitfor, " seconds.")
-            throw(ErrorException(estr))
-        end
+        wait_removed(rmprocset, waitfor)
     finally
         unlock(worker_lock)
+    end
+end
+
+function start_kill(w::Worker)
+    set_worker_state(w, W_TERMINATING)
+    # `kill` sends a message, which has to wait for the one that is being sent to `w`.
+    # That one is never complete if `w` is busy and doesn't read, so don't wait here.
+    # An interrupt ends only the wait in `wait_removed`, since `w` can't be used any more.
+    killing = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+        @async kill(w.manager, w.id, w.config)
+    end
+    @async begin
+        wait(killing; throw=false)
+        @lock worker_state_cond notify(worker_state_cond; all=true)
+    end
+    return killing
+end
+
+function is_removed(w::Worker, killing::Union{Task, Nothing})
+    terminated = (@atomic w.state) === W_TERMINATED
+    killing === nothing && return terminated
+    return istaskfailed(killing) || (istaskdone(killing) && terminated)
+end
+
+function wait_removed(rmprocset::Vector{RemovedWorker}, waitfor)
+    # `waitfor == typemax(Int)` means wait indefinitely; otherwise bound the
+    # total wait across all workers by a single shared deadline
+    deadline = waitfor == typemax(Int) ? Inf : time_ns() + waitfor * 1e9
+    for (w, killing) in rmprocset
+        @lock worker_state_cond begin
+            while !is_removed(w, killing)
+                wait_or_deadline(worker_state_cond, deadline) || break
+            end
+        end
+    end
+    for (w, killing) in rmprocset
+        # not an error if `w` exited before `kill` ran
+        if killing !== nothing && istaskfailed(killing) && killing.result !== ProcessExitedException(w.id)
+            throw(killing.result)
+        end
+    end
+
+    unremoved = [w.id for (w, _) in rmprocset if (@atomic w.state) !== W_TERMINATED]
+    if length(unremoved) > 0
+        estr = string("rmprocs: pids ", unremoved, " not terminated after ", waitfor, " seconds.")
+        throw(ErrorException(estr))
     end
 end
 
@@ -1437,29 +1454,41 @@ end
 
 const LibuvSocket = Union{TCPSocket, Base.PipeEndpoint}
 
-function terminate_all_workers()
+function terminate_all_workers(; waitfor=5.0)
     myid() != 1 && return
 
-    deadline = time_ns() + 5e9
+    # Don't take `worker_lock` here. Another task may hold it for as long as a worker is busy, in
+    # `rmprocs`, or while it waits for new workers, in `addprocs`.
+    deadline = time_ns() + waitfor * 1e9
     streams = LibuvSocket[]
+    rmprocset = RemovedWorker[]
+    reads_from = get(task_local_storage(), :distributed_reads_from, nothing)
     for w in PGRP.workers
         w isa Worker && isdefined(w, :w_stream) || continue
         stream = w.w_stream
-        stream isa LibuvSocket || continue
-        if stream.lock.locked_by === current_task() || w.send_lock.locked_by === current_task()
+        if stream isa LibuvSocket && (stream.lock.locked_by === current_task() ||
+                w.send_lock.locked_by === current_task() || w.r_stream === reads_from)
             # A signal such as ^C ends the process, and this runs on top of a task that was sending a
             # message, or of its caller, which waits for that task and never gives up the lock. The
             # rest of the message is never sent, so the worker couldn't read another one.
+            # Or it runs on top of the task that reads from the worker, so nobody notices when the
+            # worker is gone, and the worker can't exit while it is sending something.
             set_worker_state(w, W_TERMINATING)
             cut_off(stream)
-        else
-            push!(streams, stream)
+            continue
+        end
+        stream isa LibuvSocket && push!(streams, stream)
+        state = @atomic w.state
+        if state === W_CONNECTED
+            push!(rmprocset, (w, start_kill(w)))
+        elseif state === W_TERMINATING
+            push!(rmprocset, (w, nothing))
         end
     end
 
-    if nprocs() > 1
+    if !isempty(rmprocset)
         try
-            rmprocs(workers(); waitfor=5.0)
+            wait_removed(rmprocset, waitfor)
         catch _ex
             if _ex isa ErrorException
                 @warn "Forcibly interrupting busy workers" exception=_ex
@@ -1467,12 +1496,20 @@ function terminate_all_workers()
                 @error "Unexpected error when interrupting busy workers" exception=(_ex, catch_backtrace())
             end
 
-            # Might be computation bound, interrupt them and try again
-            interrupt(workers())
+            # Might be computation bound, interrupt them and wait again. They have already been told to
+            # exit. Don't wait for `manage` itself, which may have to run `ssh`.
+            filter!(((w, _),) -> (@atomic w.state) !== W_TERMINATED, rmprocset)
+            for (w, _) in rmprocset
+                errormonitor(@async manage(w.manager, w.id, w.config, :interrupt))
+            end
             try
-                rmprocs(workers(); waitfor=5.0)
+                wait_removed(rmprocset, waitfor)
             catch _ex2
-                @error "Unable to terminate all workers" exception=_ex2,catch_backtrace()
+                filter!(((w, _),) -> (@atomic w.state) !== W_TERMINATED, rmprocset)
+                if !all(((w, _),) -> w.manager isa LocalManager, rmprocset)
+                    @error "Unable to terminate all workers" exception=_ex2,catch_backtrace()
+                end
+                kill_local_workers(Worker[w for (w, _) in rmprocset if w.manager isa LocalManager])
             end
         end
     end
@@ -1488,6 +1525,19 @@ function terminate_all_workers()
             sleep(0.05)
         end
     end
+end
+
+# An interrupt doesn't stop code that only computes. Such a worker doesn't notice either that the
+# connection is lost, so it would go on after this process has ended.
+function kill_local_workers(workers::Vector{Worker})
+    isempty(workers) && return
+    @warn "Sending SIGTERM to workers $([w.id for w in workers])"
+    processes = Process[w.config.process::Process for w in workers]
+    foreach(kill, processes)
+    # That runs the exit hooks. They never end if they have to wait and another task is busy, too.
+    timedwait(() -> all(process_exited, processes), 1)
+    foreach(p -> kill(p, Base.SIGKILL), processes)
+    return
 end
 
 function has_unsent_data(stream::LibuvSocket)

@@ -246,6 +246,7 @@ end
 function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
     wpid=0          # the worker r_stream is connected to.
     boundary = similar(MSG_BOUNDARY)
+    task_local_storage(:distributed_reads_from, r_stream) # for `terminate_all_workers`
     try
         version = process_hdr(r_stream, incoming)
         serializer = ClusterSerializer(r_stream)

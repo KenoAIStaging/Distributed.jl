@@ -3135,6 +3135,13 @@ begin
     end
 end
 
+# Runs the exit hook while a message is read
+struct ExitOnArrival end
+function Serialization.deserialize(::Serialization.AbstractSerializer, ::Type{ExitOnArrival})
+    Distributed.terminate_all_workers()
+    return ExitOnArrival()
+end
+
 # A message to a worker that doesn't read is never complete. Removing the worker must not wait for it.
 @testset "remove a worker while sending to it" begin
     worker = Distributed.worker_from_id(only(addprocs(1)))
@@ -3179,6 +3186,7 @@ end
                     redirect_stderr(devnull)  # losing the connection is an error
                     while !isfile($(repr(file)))
                         Libc.systemsleep(0.01)
+                        Base.@cancel_check  # `exit` interrupts it
                     end
                 end
                 println("sending")
@@ -3203,6 +3211,16 @@ end
                 close(process)
             end
         end
+    end
+
+    # exit hooks on top of the task that reads from the worker
+    @test_logs min_level=Base.CoreLogging.Warn begin
+        worker = Distributed.worker_from_id(only(addprocs(1)))
+        remotecall_wait(() -> redirect_stderr(devnull), worker.id)
+        Distributed.remotecall_eval(Main, worker.id, :(struct ExitOnArrival end))
+        remote_do(() -> remote_do(identity, 1, Main.ExitOnArrival()), worker.id)
+        @test timedwait(() -> process_exited(worker.config.process), 60) === :ok
+        @test timedwait(() -> worker.id in Distributed.map_del_wrkr, 60) === :ok
     end
 
     # exit hooks on top of the task that writes the message, or of its caller: there is nothing to wait for
@@ -3238,6 +3256,47 @@ end
         @test_throws Base.CancellationRequest rmprocs(pid)
     end
     @test timedwait(() -> pid in Distributed.map_del_wrkr, 60) === :ok
+end
+
+# What `exit()` does with workers that are busy, but with a shorter time limit
+@testset "exit with busy workers" begin
+    # `manage` does nothing for the last one, and it isn't known to run on this host
+    pids = [addprocs(3); addprocs(WorkerArgTester(`--worker`, true))]
+    interruptible, busy, idle, foreign = Distributed.worker_from_id.(pids)
+    processes = [w.config.process for w in (interruptible, busy, idle)]
+    dir = mktempdir()
+    file = joinpath(dir, "interrupted")
+    try
+        foreach(pid -> remotecall_wait(() -> redirect_stderr(devnull), pid), pids)
+        remote_do(interruptible.id) do
+            try
+                while true
+                    Base.@cancel_check
+                end
+            finally
+                touch(file)
+            end
+        end
+        for w in (busy, foreign)
+            remote_do(() -> while true; Libc.systemsleep(0.01); end, w.id)
+        end
+        rmprocs(busy.id; waitfor=0)  # waits in another task, and ends the worker after 21 s
+        @async remotecall_fetch(length, foreign.id, zeros(8 * 10^6))
+
+        @test_logs (:warn, r"Forcibly interrupting") (:error, r"Unable to terminate") match_mode=:any begin
+            exiting = @async Distributed.terminate_all_workers(; waitfor=1)
+            @test timedwait(() -> istaskdone(exiting), 15) === :ok
+        end
+        @test timedwait(() -> all(process_exited, processes), 5) === :ok
+        # On Windows, an interrupt ends the process
+        Sys.iswindows() || @test isfile(file)
+        @test !isopen(foreign.w_stream)
+    finally
+        for w in (interruptible, busy, idle, foreign)
+            kill(w.config.process, Base.SIGKILL)
+        end
+        rm(dir; recursive=true)
+    end
 end
 
 # Test that a worker doesn't outlive its connection to master. The misbehaving master is simulated here.

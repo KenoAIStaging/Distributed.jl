@@ -112,3 +112,39 @@ end
     @test ndups == 0
     rmprocs(pid)
 end
+
+@testset "Concurrent numbering of objects for serialization" begin
+    pid = only(addprocs(1; exeflags=(exeflags[1:end-1]..., "--threads=4")))
+    # what sending functions to several workers and receiving functions from them does
+    nambiguous, nreused, nlost = remotecall_fetch(pid) do
+        nthreads = Threads.nthreads()
+        n = 1000
+        shared = [Ref(0) for _ in 1:n]
+        own = [Ref(0) for _ in 1:nthreads, _ in 1:n]
+        shared_numbers = zeros(UInt64, nthreads, n)
+        own_numbers = zeros(UInt64, nthreads, n)
+        arrived = Threads.Atomic{Int}(0)
+        Threads.@threads :static for i in 1:nthreads
+            s = Distributed.ClusterSerializer(IOBuffer())
+            for j in 1:n
+                Threads.atomic_add!(arrived, 1)
+                while arrived[] < nthreads * j
+                    GC.safepoint()
+                end
+                shared_numbers[i, j] = Distributed.object_number(s, shared[j])
+                own_numbers[i, j] = Distributed.object_number(s, own[i, j])
+            end
+            for j in 1:n
+                Distributed.remember_object(s, own[i, j], own_numbers[i, j])
+            end
+        end
+        s = Distributed.ClusterSerializer(IOBuffer())
+        return (count(!allequal, eachcol(shared_numbers)),
+                length(own) - length(unique(own_numbers)),
+                count(i -> Distributed.lookup_object_number(s, own_numbers[i]) !== own[i], eachindex(own)))
+    end
+    @test nambiguous == 0  # one object with several numbers
+    @test nreused == 0     # one number for several objects
+    @test nlost == 0
+    rmprocs(pid)
+end

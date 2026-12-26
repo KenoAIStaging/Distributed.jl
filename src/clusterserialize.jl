@@ -29,30 +29,37 @@ ClusterSerializer(io::IO) = ClusterSerializer{typeof(io)}(io)
 
 const object_numbers = WeakKeyDict()
 const obj_number_salt = Ref(0)
+const known_object_data = Dict{UInt64,Any}()
+# All connections share these tables, and several threads can serialize and deserialize messages at
+# the same time.
+const object_numbers_lock = ReentrantLock()
+
 function object_number(s::ClusterSerializer, @nospecialize(l))
     global obj_number_salt, object_numbers
-    if haskey(object_numbers, l)
-        return object_numbers[l]
+    @lock object_numbers_lock begin
+        if haskey(object_numbers, l)
+            return object_numbers[l]
+        end
+        # a hash function that always gives the same number to the same
+        # object on the same machine, and is unique over all machines.
+        ln = obj_number_salt[]+(UInt64(myid())<<44)
+        obj_number_salt[] += 1
+        object_numbers[l] = ln
+        return ln::UInt64
     end
-    # a hash function that always gives the same number to the same
-    # object on the same machine, and is unique over all machines.
-    ln = obj_number_salt[]+(UInt64(myid())<<44)
-    obj_number_salt[] += 1
-    object_numbers[l] = ln
-    return ln::UInt64
 end
 
-const known_object_data = Dict{UInt64,Any}()
-
 function lookup_object_number(s::ClusterSerializer, n::UInt64)
-    return get(known_object_data, n, nothing)
+    return @lock object_numbers_lock get(known_object_data, n, nothing)
 end
 
 function remember_object(s::ClusterSerializer, @nospecialize(o), n::UInt64)
-    known_object_data[n] = o
-    if isa(o, Core.TypeName) && !haskey(object_numbers, o)
-        # set up reverse mapping for serialize
-        object_numbers[o] = n
+    @lock object_numbers_lock begin
+        known_object_data[n] = o
+        if isa(o, Core.TypeName) && !haskey(object_numbers, o)
+            # set up reverse mapping for serialize
+            object_numbers[o] = n
+        end
     end
     return nothing
 end

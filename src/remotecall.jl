@@ -598,16 +598,36 @@ function remotecall_fetch(f, w::LocalProcess, args...; kwargs...)
     return isa(v, RemoteException) ? throw(v) : v
 end
 
+# Remove the entry that a call has created for its result, also if the call is interrupted, because
+# nobody else would. `store_result` then drops a result that arrives later.
+function forget_result(oid::RRID)
+    # shielded, as waiting for a lock throws in a cancelled scope
+    lock(client_refs.lock; cancel=nothing) do
+        delete!(PGRP.refs, oid)
+    end
+    nothing
+end
+
+# Unlike `lookup_ref`, this doesn't create an entry if there is none (any more).
+function store_result(oid::RRID, v)
+    rv = lock(client_refs) do
+        get(PGRP.refs, oid, nothing)
+    end
+    rv === nothing || put!(rv, v)
+    nothing
+end
+
 function remotecall_fetch(f, w::Worker, args...; kwargs...)
     # can be weak, because the program will have no way to refer to the Ref
     # itself, it only gets the result.
     oid = RRID()
     rv = lookup_ref(oid)
     rv.waitingfor = w.id
-    send_msg(w, MsgHeader(RRID(0,0), oid), CallMsg{:call_fetch}(f, args, kwargs))
-    v = take!(rv)
-    lock(client_refs) do
-        delete!(PGRP.refs, oid)
+    v = try
+        send_msg(w, MsgHeader(RRID(0,0), oid), CallMsg{:call_fetch}(f, args, kwargs))
+        take!(rv)
+    finally
+        forget_result(oid)
     end
     return isa(v, RemoteException) ? throw(v) : v
 end
@@ -642,14 +662,15 @@ remotecall_fetch(f, id::Integer, args...; kwargs...) =
 remotecall_wait(f, w::LocalProcess, args...; kwargs...) = wait(remotecall(f, w, args...; kwargs...))
 
 function remotecall_wait(f, w::Worker, args...; kwargs...)
+    rr = Future(w) # first, as it can throw in a cancelled scope
     prid = RRID()
     rv = lookup_ref(prid)
     rv.waitingfor = w.id
-    rr = Future(w)
-    send_msg(w, MsgHeader(remoteref_id(rr), prid), CallWaitMsg(f, args, kwargs))
-    v = fetch(rv.c)
-    lock(client_refs) do
-        delete!(PGRP.refs, prid)
+    v = try
+        send_msg(w, MsgHeader(remoteref_id(rr), prid), CallWaitMsg(f, args, kwargs))
+        fetch(rv.c)
+    finally
+        forget_result(prid)
     end
     isa(v, RemoteException) && throw(v)
     return rr
@@ -803,9 +824,11 @@ value to the return value of the call upon completion.
 function put!(r::Future, v)
     if r.where == myid()
         rid = remoteref_id(r)
-        rv = lookup_ref(rid)
-        isready(rv) && error("Future can be set only once")
         unregister = @lock r.lock begin
+            # once the value is cached, the entry may be gone, and `lookup_ref` would create a new one
+            (@atomic r.v) === nothing || error("Future can be set only once")
+            rv = lookup_ref(rid)
+            isready(rv) && error("Future can be set only once")
             put!(rv, v) # this notifies the tasks waiting on the channel in fetch
             set_future_cache(r, v) # set the cache before leaving the lock, so that the notified tasks already see it cached
             r.pins == 0

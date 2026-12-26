@@ -300,7 +300,9 @@ function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
                 # `send_msg_` tells the sender, before it sends the error to the caller.
                 w = get(map_sock_wrkr, r_stream, nothing)
                 w isa Worker && @lock w.msg_lock push!(w.unread_here, serializer.msg_number)
-                if !null_id(header.response_oid)
+                if header.response_oid.whence == myid() # the result of a call from here
+                    store_result(header.response_oid, remote_err)
+                elseif !null_id(header.response_oid)
                     ref = lookup_ref(header.response_oid)
                     put!(ref, remote_err)
                 end
@@ -430,7 +432,7 @@ function handle_msg(msg::RemoteDoMsg, header, r_stream, w_stream, version)
 end
 
 function handle_msg(msg::ResultMsg, header, r_stream, w_stream, version)
-    put!(lookup_ref(header.response_oid), msg.value)
+    store_result(header.response_oid, msg.value)
 end
 
 function handle_msg(msg::UnreadMsg, header, r_stream, w_stream, version)

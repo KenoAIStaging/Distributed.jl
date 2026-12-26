@@ -217,6 +217,15 @@ put!(f, :OK)
 @test poll_while(() -> remotecall_fetch(k->haskey(Distributed.PGRP.refs, k), wid1, fid))
 @test fetch(f) === :OK
 
+# a second put! throws, and doesn't store its value on the owner
+for owner in (myid(), wid1), f in (put!(Future(owner), :OK), remotecall(() -> :OK, owner))
+    @test fetch(f) === :OK
+    owner_entry() = remotecall_fetch(k->haskey(Distributed.PGRP.refs, k), owner, remoteref_id(f))
+    @test poll_while(owner_entry)
+    @test_throws ErrorException("Future can be set only once") put!(f, :again)
+    @test !owner_entry()
+end
+
 # But not before it is cached: until then, this process still needs the owner if the put! is
 # interrupted, and so does a process that gets a copy of the Future meanwhile.
 @testset "owner keeps the value during put!" for meanwhile in (:cancel, :interrupt, :send)
@@ -375,6 +384,37 @@ remotecall_fetch(f25847, id_other, f)
 finalize(f)
 yield() # flush gc msgs
 @test poll_while(() -> remotecall_fetch(chk_rrid->(yield(); haskey(Distributed.PGRP.refs, chk_rrid)), id_other, rrid))
+
+# An interrupted call leaves no entry for its result, and the result creates none when it arrives
+@everywhere [wid1] begin
+    struct OnlyOnOwner end # a result of this type is an error for the caller
+    late_task = Ref{Task}()
+    const late_event = Base.Event(true)
+end
+@testset "result of an interrupted call" begin
+    @testset for call in (remotecall_fetch, remotecall_wait), by_token in (true, false),
+                 late_result in (:(:OK), :(error()), :(OnlyOnOwner()))
+        f = @eval () -> (late_task[] = current_task(); wait(late_event); $late_result)
+        entries() = @lock Distributed.client_refs collect(keys(Distributed.PGRP.refs))
+        before = entries()
+        source = Base.CancellationTokenSource()
+        t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            @async call(f, wid1)
+        end
+        @test timedwait(() -> remotecall_fetch(() -> isassigned(late_task), wid1), 60) === :ok
+        by_token ? Base.cancel!(source) : schedule(t, InterruptException(); error=true)
+        @test_throws TaskFailedException wait(t)
+        @test isempty(setdiff(entries(), before))
+        # the reply to this arrives after the result
+        remotecall_fetch(wid1) do
+            notify(late_event)
+            wait(late_task[]; throw=false)
+            global late_task = Ref{Task}()
+            nothing
+        end
+        @test isempty(setdiff(entries(), before))
+    end
+end
 
 # Distributed GC tests for RemoteChannels
 function test_remoteref_dgc(id)

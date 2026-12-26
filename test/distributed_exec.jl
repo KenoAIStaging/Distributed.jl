@@ -1974,6 +1974,64 @@ let s = Distributed.ClusterSerializer(IOBuffer())
     end
 end
 
+# Globals that are defined after a function was first sent are sent with the later calls.
+global late_f = ()->@isdefined(late_v) ? late_v : 0
+@test remotecall_fetch(late_f, id_other) == 0
+global late_v = 1
+@test remotecall_fetch(late_f, id_other) == 1
+late_v = [2]
+@test remotecall_fetch(late_f, id_other) == [2]
+late_v[1] = 3
+@test remotecall_fetch(late_f, id_other) == [3]
+
+# The same if only an inner function uses them, and if another function was sent with them before.
+global late_g = x->sum(y->y*late_w, x)
+@test_throws RemoteException remotecall_fetch(late_g, id_other, [1, 2])
+global late_w = 10
+@test remotecall_fetch(()->late_w, id_other) == 10
+late_w = 20
+@test remotecall_fetch(late_g, id_other, [1, 2]) == 60
+
+global late_h = ()->late_c
+@test_throws RemoteException remotecall_fetch(late_h, id_other)
+const late_c = 4
+@test remotecall_fetch(late_h, id_other) == 4
+@test remotecall_fetch(()->isconst(Main, :late_c), id_other)
+
+# A name of another module is not sent, but it is once Main defines it.
+module LateNames
+    export late_name
+    late_name = 1
+end
+using .LateNames
+global late_n = ()->@isdefined(late_name) ? late_name : 0
+@test late_n() == 1
+@test remotecall_fetch(late_n, id_other) == 0
+global late_name = 2
+@test remotecall_fetch(late_n, id_other) == 2
+
+# What only the worker defines is left alone.
+@test remotecall_fetch(Core.eval, id_other, Main, :(global late_own = 5)) == 5
+for i in 1:2
+    @test remotecall_fetch(()->late_own, id_other) == 5
+end
+
+# Neither is a constant that Main has from two modules (the same value in both).
+module LateConst1
+    export late_const
+    const late_const = 1
+end
+module LateConst2
+    export late_const
+    const late_const = 1
+end
+global late_m = ()->@isdefined(late_const) ? late_const : 0
+@test remotecall_fetch(late_m, id_other) == 0
+using .LateConst1, .LateConst2
+@test late_m() == 1
+@test remotecall_fetch(late_m, id_other) == 0
+@test remotecall_fetch(()->@isdefined(late_const) ? late_const : 0, id_other) == 0
+
 # consts
 const c1 = fill(1., 10)
 @test remotecall_fetch(()->c1, id_other) == c1

@@ -12,7 +12,7 @@ import Serialization: object_number, lookup_object_number, remember_object, rese
 # the rest of a message. It records which globals have to be checked for changes.
 struct SentPart
     isfunction::Bool
-    glbs::Vector{Symbol}     # Globals of Main that the function uses.
+    glbs::Vector{Symbol}     # Globals of Main that the function uses, defined or not.
     parts::Vector{SentPart}  # Anonymous functions in this part, and other parts that it refers back to.
 end
 SentPart(isfunction::Bool) = SentPart(isfunction, Symbol[], SentPart[])
@@ -178,13 +178,12 @@ end
 
 function serialize(s::ClusterSerializer, g::GlobalRef)
     # Record if required and then invoke the default GlobalRef serializer.
+    # The code is sent only once, so this includes globals that are not defined yet.
     sym = g.name
-    if g.mod === Main && isdefined(g.mod, sym)
-        if (binding_module(Main, sym) === Main) && s.part.isfunction &&
-            !startswith(string(sym), "#") # Anonymous functions are handled via FULL_GLOBALREF_TAG
+    if g.mod === Main && s.part.isfunction && !(sym in s.part.glbs) &&
+        !startswith(string(sym), "#") # Anonymous functions are handled via FULL_GLOBALREF_TAG
 
-            push!(s.part.glbs, sym)
-        end
+        push!(s.part.glbs, sym)
     end
 
     invoke(serialize, Tuple{AbstractSerializer, GlobalRef}, s, g)
@@ -209,6 +208,8 @@ function syms_2b_sent(s::ClusterSerializer, part::SentPart)
         for sym in part.glbs
             sym in s.glbs_checked && continue
             push!(s.glbs_checked, sym)
+            # Skip what Main does not define itself. It may do so before a later message.
+            isdefinedglobal(Main, sym, false) || continue
             v = getfield(Main, sym)
 
             if !isbits(v) && haskey(s.glbs_sent, sym)

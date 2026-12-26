@@ -214,8 +214,45 @@ isready(f)
 
 @test remotecall_fetch(k->haskey(Distributed.PGRP.refs, k), wid1, fid) == true
 put!(f, :OK)
-@test remotecall_fetch(k->haskey(Distributed.PGRP.refs, k), wid1, fid) == false
+@test poll_while(() -> remotecall_fetch(k->haskey(Distributed.PGRP.refs, k), wid1, fid))
 @test fetch(f) === :OK
+
+# But not before it is cached: until then, this process still needs the owner if the put! is
+# interrupted, and so does a process that gets a copy of the Future meanwhile.
+@testset "owner keeps the value during put!" for meanwhile in (:cancel, :interrupt, :send)
+    f = Future(wid1)
+    # the call of a put! that has been sent and waits for the reply
+    waits_for_owner() = @lock Distributed.client_refs any(values(Distributed.PGRP.refs)) do rv
+        rv.waitingfor == wid1 && !isempty(rv.c.cond_take)
+    end
+    mktempdir() do dir
+        file = joinpath(dir, "continue")
+        remote_do(wid1) do # without a yield, so that the owner doesn't handle the put! before
+            while !isfile(file)
+                Libc.systemsleep(0.01)
+            end
+        end
+        source = Base.CancellationTokenSource()
+        put_task = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            @async put!(f, :OK)
+        end
+        try
+            @test timedwait(waits_for_owner, 60) === :ok
+            if meanwhile === :send
+                f = remotecall(fetch, wid2, f)
+            else
+                meanwhile === :cancel ? Base.cancel!(source) :
+                                        schedule(put_task, InterruptException(); error=true)
+                @test_throws TaskFailedException wait(put_task)
+            end
+        finally
+            touch(file)
+        end
+        fetch_task = @async fetch(f)
+        @test timedwait(() -> istaskdone(fetch_task), 60) === :ok
+        @test istaskdone(fetch_task) && fetch(fetch_task) === :OK
+    end
+end
 
 # Unregistering this process from a Future's owner must not strand an owner call that
 # another task already started on the same Future. The calls are parked before their owner

@@ -812,10 +812,15 @@ function put!(r::Future, v)
         end
         unregister && del_client(rid, myid())
     else
-        @lock r.lock begin # same idea as above if there were any local tasks fetching on this Future
-            call_on_owner(put_future, r, v, myid(), r.pins == 0)
+        unregister = @lock r.lock begin # same idea as above if there were any local tasks fetching on this Future
+            (@atomic r.v) === nothing || error("Future can be set only once")
+            call_on_owner(put_future, r, v)
             set_future_cache(r, v)
+            r.pins == 0
         end
+        # Not in `put_future`: until the value is cached here, the owner has to keep it, because
+        # the `put!` can be interrupted, and `r` is sent to other processes without the value.
+        unregister && send_del_client(r)
     end
     r
 end
@@ -825,13 +830,10 @@ function set_future_cache(r::Future, v)
     ok || error("internal consistency error detected for Future")
 end
 
-function put_future(rid, v, caller, unregister::Bool)
+function put_future(rid, v)
     rv = lookup_ref(rid)
     isready(rv) && error("Future can be set only once")
     put!(rv, v)
-    # The caller has the value and hence can be removed from the remote store,
-    # unless it has owner calls in flight; it then unregisters when they finish.
-    unregister && del_client(rid, caller)
     nothing
 end
 

@@ -2032,6 +2032,78 @@ using .LateConst1, .LateConst2
 @test remotecall_fetch(late_m, id_other) == 0
 @test remotecall_fetch(()->@isdefined(late_const) ? late_const : 0, id_other) == 0
 
+# A global that isn't of a bits type is sent again if it had such a value in between.
+global alt_f = ()->alt_v
+let a = [1]
+    for v in (a, 2, a, nothing, a)
+        global alt_v = v
+        @test remotecall_fetch(alt_f, id_other) == v
+    end
+end
+
+# A CachingPool sends a function only once, but later calls send the globals that have changed.
+global pool_k = 1
+global pool_v = [1, 2]
+global pool_fs = [y->y * pool_k]
+global pool_f = x->(x * pool_k, pool_v[1], sum(y->y + pool_k, [x]), pool_fs[1](x), @isdefined(pool_late) ? pool_late : 0)
+global pool_calls = let pool = CachingPool([id_other])
+    (()->pmap(pool_f, pool, 1:3),
+     ()->pmap(pool_f, pool, 1:3; batch_size=2),
+     ()->map(x->remotecall_fetch(pool_f, pool, x), 1:3),
+     ()->map(remote(pool, pool_f), 1:3),
+     ()->map(x->fetch(remotecall(pool_f, pool, x)), 1:3))
+end
+function test_pool_calls()
+    for call in pool_calls
+        @test call() == map(pool_f, 1:3)
+        global pool_k += 1
+        @test call() == map(pool_f, 1:3)
+        global pool_v = [pool_k, 0]
+        @test call() == map(pool_f, 1:3)
+        pool_v[1] += 1
+        @test call() == map(pool_f, 1:3)
+    end
+end
+test_pool_calls()
+global pool_late = 1
+test_pool_calls()
+
+# Values that have not changed are not sent, so what the worker has assigned stays.
+@test remotecall_fetch(Core.eval, id_other, Main, :(pool_v[1] = -1; pool_k = -1)) == -1
+for call in pool_calls
+    @test call() == [(-x, -1, x - 1, -x, 1) for x in 1:3]
+end
+pool_v[1] = 5
+for call in pool_calls
+    @test call() == [(-x, 5, x - 1, -x, 1) for x in 1:3]
+end
+
+# A function in the arguments of a call through a pool sends its numbers, changed or not.
+global pool_n = 0
+let pool = CachingPool([id_other]), inc = g->(global pool_n += 1; g()), get_n = ()->pool_n
+    @test [remotecall_fetch(inc, pool, get_n) for _ in 1:3] == [1, 1, 1]
+    @test pmap(inc, pool, fill(get_n, 3)) == [1, 1, 1]
+end
+
+# One pmap looks for changes only once per worker.
+@everywhere mutable struct PoolHashed
+    x::Int
+end
+global pool_nhash = 0
+Base.hash(a::PoolHashed, h::UInt) = (global pool_nhash += 1; hash(a.x, h))
+global pool_h = PoolHashed(1)
+global pool_g = x->x + pool_h.x
+let pool = CachingPool([id_other])
+    @test pmap(pool_g, pool, 1:10) == 2:11
+    for kwargs in ((;), (; batch_size=2))
+        pool_h.x += 1
+        @test pmap(pool_g, pool, 1:10; kwargs...) == (1:10) .+ pool_h.x
+        global pool_nhash = 0
+        @test pmap(pool_g, pool, 1:10; kwargs...) == (1:10) .+ pool_h.x
+        @test pool_nhash == 1
+    end
+end
+
 # consts
 const c1 = fill(1., 10)
 @test remotecall_fetch(()->c1, id_other) == c1

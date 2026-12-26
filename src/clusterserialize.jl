@@ -25,7 +25,8 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
 
     pid::Int                                     # Worker we are connected to.
     tn_obj_sent::Set{UInt64}                     # TypeName objects sent
-    glbs_sent::Dict{Symbol, Tuple{UInt64, WeakRef, SentPart}}  # symbol -> (hash, weak reference, value)
+    glbs_sent::Dict{Symbol, Tuple{UInt64, Any, SentPart}}  # symbol -> (hash, weak reference, value)
+                                                 # For bits types: (0, the value itself, value)
     tnobj_parts::Dict{UInt64, SentPart}          # Track globals referenced in anonymous functions.
 
     # State of the current message
@@ -35,7 +36,7 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
 
     function ClusterSerializer{I}(io::I) where I<:IO
         s = new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
-            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, WeakRef, SentPart}}(), Dict{UInt64, SentPart}(),
+            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, Any, SentPart}}(), Dict{UInt64, SentPart}(),
             SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}())
         return reset_state(s)
     end
@@ -193,12 +194,12 @@ end
 # a) has not been sent previously, i.e., we are seeing this binding for the first time, or,
 # b) hash value has changed or
 # c) it is bound to a different object, or
-# d) is a bits type
+# d) is a bits type, unless `resend_bits` is false.
 # Non-isbits values are tracked by a weak reference, as a different value can have the same hash
 # and objectid (e.g. a redefined type).
 # This checks the globals of the function itself, of functions inside of it, and of functions in the
 # values of globals that are not sent again, at any depth. Each global is checked once per message.
-function syms_2b_sent(s::ClusterSerializer, part::SentPart)
+function syms_2b_sent(s::ClusterSerializer, part::SentPart; resend_bits::Bool=true)
     lst = Symbol[]
     parts = [part]
     for part in parts # grows in the loop
@@ -212,11 +213,15 @@ function syms_2b_sent(s::ClusterSerializer, part::SentPart)
             isdefinedglobal(Main, sym, false) || continue
             v = getfield(Main, sym)
 
-            if !isbits(v) && haskey(s.glbs_sent, sym)
+            if !(isbits(v) && resend_bits) && haskey(s.glbs_sent, sym)
                 # We have sent this binding before, see if it has changed.
                 hval, ref, value = s.glbs_sent[sym]
-                if hval == hash(sym, hash(v)) && ref.value === v
+                unchanged = isbits(v) ? ref === v :
+                    ref isa WeakRef && ref.value === v && hval == hash(sym, hash(v))
+                if unchanged
                     value in parts || push!(parts, value)
+                    # Functions in the arguments of the call still send it.
+                    isbits(v) && delete!(s.glbs_checked, sym)
                     continue
                 end
             end
@@ -230,9 +235,7 @@ function serialize_global_from_main(s::ClusterSerializer, sym)
     v = getfield(Main, sym)
 
     value = SentPart(false)
-    if !isbits(v)
-        s.glbs_sent[sym] = (hash(sym, hash(v)), WeakRef(v), value)
-    end
+    s.glbs_sent[sym] = isbits(v) ? (UInt64(0), v, value) : (hash(sym, hash(v)), WeakRef(v), value)
 
     serialize(s, isconst(Main, sym))
     prev = switch_part(s, value)

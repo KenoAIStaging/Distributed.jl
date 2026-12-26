@@ -319,15 +319,47 @@ Return an anonymous function that executes function `f` on an available worker
 remote(f) = (args...; kwargs...)->remotecall_fetch(f, default_worker_pool(), args...; kwargs...)
 remote(p::AbstractWorkerPool, f) = (args...; kwargs...)->remotecall_fetch(f, p, args...; kwargs...)
 
+# What a call through a `CachingPool` sends for a function. The first call to a worker sends all of
+# `f`, and the worker keeps it in `ref`. Later calls send `ref` and the globals that have changed.
+struct CachedFunction
+    f::Any
+    ref::RemoteChannel
+    part::SentPart  # what was sent for `f`, to find the globals that it uses
+    first::Bool
+end
+
+function serialize(s::ClusterSerializer, c::CachedFunction)
+    if c.first
+        prev = switch_part(s, c.part)
+        serialize(s, (c.f, c.ref))
+        switch_part(s, prev)
+    else
+        serialize_type(s, CachedFunction)
+        # Unlike other calls, this doesn't send unchanged values of bits types. They would replace
+        # what the function has assigned on the worker, e.g. data that it has loaded there and
+        # keeps in a global that is `nothing` here.
+        syms = syms_2b_sent(s, c.part; resend_bits=false)
+        serialize(s, syms)
+        foreach(sym->serialize_global_from_main(s, sym), syms)
+        serialize(s, c.ref)
+    end
+    nothing
+end
+
+function deserialize(s::ClusterSerializer, ::Type{CachedFunction})
+    foreach(sym->deserialize_global_from_main(s, sym), deserialize(s))
+    return deserialize(s)::RemoteChannel
+end
+
 mutable struct CachingPool <: AbstractWorkerPool
     channel::Channel{Int}
     workers::Set{Int}
 
-    # Mapping between a tuple (worker_id, f) and a RemoteChannel
-    map_obj2ref::IdDict{Tuple{Int, Function}, RemoteChannel}
+    # Mapping between a tuple (worker_id, f) and what calls after the first one send for f
+    map_obj2ref::IdDict{Tuple{Int, Function}, CachedFunction}
 
     function CachingPool()
-        wp = new(Channel{Int}(typemax(Int)), Set{Int}(), IdDict{Tuple{Int, Function}, RemoteChannel}())
+        wp = new(Channel{Int}(typemax(Int)), Set{Int}(), IdDict{Tuple{Int, Function}, CachedFunction}())
         finalizer(clear!, wp)
         wp
     end
@@ -349,6 +381,11 @@ To clear the cache earlier, use `clear!(pool)`.
 
 For global variables, only the bindings are captured in a closure, not the data.
 `let` blocks can be used to capture global data.
+
+If a global variable under `Main` that a cached function uses has changed since it was last sent to
+a worker, the next call sends the new value. One [`pmap`](@ref) looks for changes only in its first
+call to each worker. Changes to data that is captured in a closure are only sent after the cache
+has been cleared.
 
 # Examples
 ```julia
@@ -376,8 +413,8 @@ end
 Removes all cached functions from all participating workers.
 """
 function clear!(pool::CachingPool)
-    for (_,rr) in pool.map_obj2ref
-        finalize(rr)
+    for (_,c) in pool.map_obj2ref
+        finalize(c.ref)
     end
     empty!(pool.map_obj2ref)
     pool
@@ -388,14 +425,24 @@ function exec_from_cache(f_ref::Tuple{Function, RemoteChannel}, args...; kwargs.
     put!(f_ref[2], f_ref[1])        # Cache locally
     f_ref[1](args...; kwargs...)
 end
+# Only if the worker is this process, see `serialize(::ClusterSerializer, ::CachedFunction)`.
+exec_from_cache(c::CachedFunction, args...; kwargs...) =
+    exec_from_cache(c.first ? (c.f, c.ref) : c.ref, args...; kwargs...)
+
+function cached_function(pool::CachingPool, worker::Int, f)
+    c = get(pool.map_obj2ref, (worker, f), nothing)
+    c === nothing || return c
+    ref, part = RemoteChannel(worker), SentPart(false)
+    pool.map_obj2ref[(worker, f)] = CachedFunction(f, ref, part, false)   # Add to tracker
+    return CachedFunction(f, ref, part, true)
+end
 
 function remotecall_pool(rc_f, f, pool::CachingPool, args...; kwargs...)
     worker = take!(pool)
-    f_ref = get(pool.map_obj2ref, (worker, f), (f, RemoteChannel(worker)))
-    isa(f_ref, Tuple) && (pool.map_obj2ref[(worker, f)] = f_ref[2])   # Add to tracker
+    c = cached_function(pool, worker, f)
 
     try
-        rc_f(exec_from_cache, worker, f_ref, args...; kwargs...)
+        rc_f(exec_from_cache, worker, c, args...; kwargs...)
     finally
         put!(pool, worker)
     end
@@ -405,11 +452,10 @@ end
 # before putting the worker back in the pool.
 function remotecall_pool(rc_f::typeof(remotecall), f, pool::CachingPool, args...; kwargs...)
     worker = take!(pool)
-    f_ref = get(pool.map_obj2ref, (worker, f), (f, RemoteChannel(worker)))
-    isa(f_ref, Tuple) && (pool.map_obj2ref[(worker, f)] = f_ref[2])   # Add to tracker
+    c = cached_function(pool, worker, f)
 
     x = try
-        rc_f(exec_from_cache, worker, f_ref, args...; kwargs...)
+        rc_f(exec_from_cache, worker, c, args...; kwargs...)
     catch
         put!(pool, worker)
         rethrow()

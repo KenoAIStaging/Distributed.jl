@@ -1,11 +1,21 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Serialization: serialize_cycle, deserialize_cycle, writetag,
-                     serialize_typename, deserialize_typename,
-                     TYPENAME_TAG, TASK_TAG, reset_state, serialize_type
+using Serialization: deserialize_cycle, writetag,
+                     serialize_typename, deserialize_typename, should_send_whole_type,
+                     TYPENAME_TAG, TASK_TAG, serialize_type
 using Serialization.__deserialized_types__
 
-import Serialization: object_number, lookup_object_number, remember_object
+import Serialization: object_number, lookup_object_number, remember_object, reset_state,
+                      serialize_cycle
+
+# A part of what is sent to a worker: the code of an anonymous function, the value of a global, or
+# the rest of a message. It records which globals have to be checked for changes.
+struct SentPart
+    isfunction::Bool
+    glbs::Vector{Symbol}     # Globals of Main that the function uses.
+    parts::Vector{SentPart}  # Anonymous functions in this part, and other parts that it refers back to.
+end
+SentPart(isfunction::Bool) = SentPart(isfunction, Symbol[], SentPart[])
 
 mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
     io::I
@@ -15,19 +25,30 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
 
     pid::Int                                     # Worker we are connected to.
     tn_obj_sent::Set{UInt64}                     # TypeName objects sent
-    glbs_sent::Dict{Symbol, Tuple{UInt64, WeakRef}}  # symbol -> (hash, weak reference)
-    glbs_in_tnobj::Dict{UInt64, Vector{Symbol}}  # Track globals referenced in
-                                                 # anonymous functions.
-    tnobjs_in_tnobj::Dict{UInt64, Vector{UInt64}}  # Track other anonymous functions inside of them.
-    anonfunc_id::UInt64
+    glbs_sent::Dict{Symbol, Tuple{UInt64, WeakRef, SentPart}}  # symbol -> (hash, weak reference, value)
+    tnobj_parts::Dict{UInt64, SentPart}          # Track globals referenced in anonymous functions.
+
+    # State of the current message
+    part::SentPart                               # What is being sent.
+    part_starts::Vector{Tuple{Int, SentPart}}    # `counter` at each change of `part`
+    glbs_checked::Set{Symbol}                    # Globals that have been checked for changes.
 
     function ClusterSerializer{I}(io::I) where I<:IO
-        new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
-            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, WeakRef}}(), Dict{UInt64, Vector{Symbol}}(),
-            Dict{UInt64, Vector{UInt64}}(), 0)
+        s = new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
+            Set{UInt64}(), Dict{Symbol, Tuple{UInt64, WeakRef, SentPart}}(), Dict{UInt64, SentPart}(),
+            SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}())
+        return reset_state(s)
     end
 end
 ClusterSerializer(io::IO) = ClusterSerializer{typeof(io)}(io)
+
+function reset_state(s::ClusterSerializer)
+    invoke(reset_state, Tuple{AbstractSerializer}, s)
+    empty!(s.part_starts)
+    empty!(s.glbs_checked)
+    switch_part(s, SentPart(false))
+    return s
+end
 
 const object_numbers = WeakKeyDict()
 const obj_number_salt = Ref(0)
@@ -82,12 +103,53 @@ function deserialize(s::ClusterSerializer, ::Type{Core.TypeName})
     return tn
 end
 
+# Change the part that is being sent, and return the previous one.
+function switch_part(s::ClusterSerializer, part::SentPart)
+    prev = s.part
+    s.part = part
+    push!(s.part_starts, (s.counter, part))
+    return prev
+end
+
+function note_part(s::ClusterSerializer, part::SentPart)
+    parts = s.part.parts
+    part in parts || push!(parts, part)
+    return nothing
+end
+
+function note_functions_in_type(s::ClusterSerializer, @nospecialize(t))
+    t isa DataType || return nothing
+    should_send_whole_type(t) && note_part(s, function_part(s, object_number(s, t.name)))
+    for p in t.parameters
+        note_functions_in_type(s, p isa Type ? p : typeof(p))
+    end
+    return nothing
+end
+
+function_part(s::ClusterSerializer, identifier) = get!(() -> SentPart(true), s.tnobj_parts, identifier)
+
+# If an object is in the message already, only a back-reference to it is sent. The anonymous functions
+# in it were noted for the part that it was sent with, and have to be noted for the current one, too.
+function serialize_cycle(s::ClusterSerializer, @nospecialize(x))
+    invoke(serialize_cycle, Tuple{AbstractSerializer, Any}, s, x) || return false
+    x isa Union{Symbol, String, Core.TypeName} && return true
+    part = s.part_starts[searchsortedlast(s.part_starts, s.table[x]::Int; by=first)][2]
+    if part !== s.part
+        if x isa Type
+            note_functions_in_type(s, x)
+        elseif x isa Union{Array, Memory} && isbitstype(eltype(x))
+            note_functions_in_type(s, eltype(x))
+        else
+            note_part(s, part)
+        end
+    end
+    return true
+end
+
 function serialize(s::ClusterSerializer, t::Core.TypeName)
     identifier = object_number(s, t)
-    if s.anonfunc_id != 0
-        inner_ids = get!(s.tnobjs_in_tnobj, s.anonfunc_id, UInt64[])
-        identifier in inner_ids || push!(inner_ids, identifier)
-    end
+    part = function_part(s, identifier)
+    note_part(s, part)
     serialize_cycle(s, t) && return
     writetag(s.io, TYPENAME_TAG)
 
@@ -98,46 +160,30 @@ function serialize(s::ClusterSerializer, t::Core.TypeName)
         # Track globals referenced in this anonymous function, and other anonymous functions
         # inside of it. This information is used to resend modified globals when we
         # only send the identifier.
-        prev = s.anonfunc_id
-        s.anonfunc_id = identifier
-        try
-            serialize_typename(s, t)
-        finally
-            s.anonfunc_id = prev
-        end
+        prev = switch_part(s, part)
+        serialize_typename(s, t)
+        switch_part(s, prev)
         push!(s.tn_obj_sent, identifier)
         finalizer(t) do x
-            cleanup_tname_refs(s, identifier)
+            cleanup_tname_part(s, identifier)
         end
     end
 
-    # Send global refs if required. With the whole function, those inside of it have been sent, too,
-    # each with its own globals. With the identifier alone, it has to be done for them here.
-    syms = syms_2b_sent(s, send_whole ? UInt64[identifier] : with_inner_tnobjs(s, identifier))
+    # Send global refs if required.
+    syms = syms_2b_sent(s, part)
     serialize(s, syms)
     foreach(sym->serialize_global_from_main(s, sym), syms)
     nothing
-end
-
-# The identifiers of an anonymous function and of all those inside of it, at any depth.
-function with_inner_tnobjs(s::ClusterSerializer, identifier::UInt64)
-    ids = UInt64[identifier]
-    for id in ids # grows in the loop
-        for inner_id in get(s.tnobjs_in_tnobj, id, UInt64[])
-            inner_id in ids || push!(ids, inner_id)
-        end
-    end
-    return ids
 end
 
 function serialize(s::ClusterSerializer, g::GlobalRef)
     # Record if required and then invoke the default GlobalRef serializer.
     sym = g.name
     if g.mod === Main && isdefined(g.mod, sym)
-        if (binding_module(Main, sym) === Main) && (s.anonfunc_id != 0) &&
+        if (binding_module(Main, sym) === Main) && s.part.isfunction &&
             !startswith(string(sym), "#") # Anonymous functions are handled via FULL_GLOBALREF_TAG
 
-            push!(get!(s.glbs_in_tnobj, s.anonfunc_id, []), sym)
+            push!(s.part.glbs, sym)
         end
     end
 
@@ -151,37 +197,47 @@ end
 # d) is a bits type
 # Non-isbits values are tracked by a weak reference, as a different value can have the same hash
 # and objectid (e.g. a redefined type).
-function syms_2b_sent(s::ClusterSerializer, identifiers)
+# This checks the globals of the function itself, of functions inside of it, and of functions in the
+# values of globals that are not sent again, at any depth. Each global is checked once per message.
+function syms_2b_sent(s::ClusterSerializer, part::SentPart)
     lst = Symbol[]
-    for identifier in identifiers, sym in get(s.glbs_in_tnobj, identifier, Symbol[])
-        v = getfield(Main, sym)
+    parts = [part]
+    for part in parts # grows in the loop
+        for inner in part.parts
+            inner in parts || push!(parts, inner)
+        end
+        for sym in part.glbs
+            sym in s.glbs_checked && continue
+            push!(s.glbs_checked, sym)
+            v = getfield(Main, sym)
 
-        if isbits(v)
-            push!(lst, sym)
-        else
-            if haskey(s.glbs_sent, sym)
+            if !isbits(v) && haskey(s.glbs_sent, sym)
                 # We have sent this binding before, see if it has changed.
-                hval, ref = s.glbs_sent[sym]
-                if hval != hash(sym, hash(v)) || ref.value !== v
-                    push!(lst, sym)
+                hval, ref, value = s.glbs_sent[sym]
+                if hval == hash(sym, hash(v)) && ref.value === v
+                    value in parts || push!(parts, value)
+                    continue
                 end
-            else
-                push!(lst, sym)
             end
+            push!(lst, sym)
         end
     end
-    return unique(lst)
+    return lst
 end
 
 function serialize_global_from_main(s::ClusterSerializer, sym)
     v = getfield(Main, sym)
 
+    value = SentPart(false)
     if !isbits(v)
-        s.glbs_sent[sym] = (hash(sym, hash(v)), WeakRef(v))
+        s.glbs_sent[sym] = (hash(sym, hash(v)), WeakRef(v), value)
     end
 
     serialize(s, isconst(Main, sym))
+    prev = switch_part(s, value)
     serialize(s, v)
+    switch_part(s, prev)
+    nothing
 end
 
 function deserialize_global_from_main(s::ClusterSerializer, sym)
@@ -212,9 +268,8 @@ function deserialize_global_from_main(s::ClusterSerializer, sym)
     return nothing
 end
 
-function cleanup_tname_refs(s::ClusterSerializer, identifier)
-    delete!(s.glbs_in_tnobj, identifier)
-    delete!(s.tnobjs_in_tnobj, identifier)
+function cleanup_tname_part(s::ClusterSerializer, identifier)
+    delete!(s.tnobj_parts, identifier)
 end
 
 # TODO: cleanup from s.tn_obj_sent

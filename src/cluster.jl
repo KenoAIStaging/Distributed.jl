@@ -1204,16 +1204,25 @@ end
 function _rmprocs(pids, waitfor)
     lock(worker_lock)
     try
-        rmprocset = Union{LocalProcess, Worker}[]
+        rmprocset = Tuple{Worker, Task}[]
         for p in pids
             if p == 1
                 @warn "rmprocs: process 1 not removed"
             else
                 if haskey(map_pid_wrkr, p)
-                    w = map_pid_wrkr[p]
+                    w = map_pid_wrkr[p]::Worker
                     set_worker_state(w, W_TERMINATING)
-                    kill(w.manager, p, w.config)
-                    push!(rmprocset, w)
+                    # `kill` sends a message, which has to wait for the one that is being sent to `w`.
+                    # That one is never complete if `w` is busy and doesn't read, so don't wait here.
+                    # An interrupt ends only the wait below, since `w` can't be used any more.
+                    killing = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+                        @async kill(w.manager, p, w.config)
+                    end
+                    @async begin
+                        wait(killing; throw=false)
+                        @lock worker_state_cond notify(worker_state_cond; all=true)
+                    end
+                    push!(rmprocset, (w, killing))
                 end
             end
         end
@@ -1221,15 +1230,21 @@ function _rmprocs(pids, waitfor)
         # `waitfor == typemax(Int)` means wait indefinitely; otherwise bound the
         # total wait across all workers by a single shared deadline
         deadline = waitfor == typemax(Int) ? Inf : time_ns() + waitfor * 1e9
-        for w in rmprocset
+        for (w, killing) in rmprocset
             @lock worker_state_cond begin
-                while (@atomic w.state) !== W_TERMINATED
+                while !(istaskdone(killing) && (istaskfailed(killing) || (@atomic w.state) === W_TERMINATED))
                     wait_or_deadline(worker_state_cond, deadline) || break
                 end
             end
         end
+        for (w, killing) in rmprocset
+            # not an error if `w` exited before `kill` ran
+            if istaskfailed(killing) && killing.result !== ProcessExitedException(w.id)
+                throw(killing.result)
+            end
+        end
 
-        unremoved = [wrkr.id for wrkr in filter(w -> (@atomic w.state) !== W_TERMINATED, rmprocset)]
+        unremoved = [w.id for (w, _) in rmprocset if (@atomic w.state) !== W_TERMINATED]
         if length(unremoved) > 0
             estr = string("rmprocs: pids ", unremoved, " not terminated after ", waitfor, " seconds.")
             throw(ErrorException(estr))
@@ -1412,8 +1427,26 @@ function check_same_host(pids)
     end
 end
 
+const LibuvSocket = Union{TCPSocket, Base.PipeEndpoint}
+
 function terminate_all_workers()
     myid() != 1 && return
+
+    deadline = time_ns() + 5e9
+    streams = LibuvSocket[]
+    for w in PGRP.workers
+        w isa Worker && isdefined(w, :w_stream) || continue
+        stream = w.w_stream
+        stream isa LibuvSocket || continue
+        if stream.lock.locked_by === current_task()
+            # A signal such as ^C ends the process, and this runs on top of a task that was sending a
+            # message. The rest of it is never sent, so the worker couldn't read another one.
+            set_worker_state(w, W_TERMINATING)
+            cut_off(stream)
+        else
+            push!(streams, stream)
+        end
+    end
 
     if nprocs() > 1
         try
@@ -1434,6 +1467,38 @@ function terminate_all_workers()
             end
         end
     end
+
+    # Julia closes the streams when it exits, but first waits until everything written to them has been
+    # sent. That takes forever if a worker is busy and doesn't read.
+    for stream in streams
+        while has_unsent_data(stream)
+            if time_ns() > deadline
+                cut_off(stream)
+                break
+            end
+            sleep(0.05)
+        end
+    end
+end
+
+function has_unsent_data(stream::LibuvSocket)
+    Base.iolock_begin()
+    unsent = isopen(stream) &&
+        ccall(:uv_stream_get_write_queue_size, Csize_t, (Ptr{Cvoid},), stream.handle) > 0
+    Base.iolock_end()
+    return unsent
+end
+
+# Close the connection to a worker at once. The rest of what was written to it is lost, and the worker
+# exits when it notices.
+function cut_off(stream::LibuvSocket)
+    Base.iolock_begin()
+    if isopen(stream)
+        ccall(:jl_forceclose_uv, Cvoid, (Ptr{Cvoid},), stream.handle)
+        stream.status = Base.StatusClosing
+    end
+    Base.iolock_end()
+    return nothing
 end
 
 function choose_bind_addr()
@@ -1496,8 +1561,11 @@ function atexit_handler()
 
     Threads.atomic_xchg!(shutting_down, true)
     @lock any_gc_flag notify(any_gc_flag)
-    if !isnothing(gc_msgs_task)
-        wait(gc_msgs_task::Task)
+    task = gc_msgs_task
+    # If a signal ended the process, this can run on top of that task, or of one that it waits for before
+    # it can send a message. Then it never ends.
+    if !isnothing(task) && task !== current_task()
+        timedwait(() -> istaskdone(task), 1; pollint=0.001)
     end
 end
 

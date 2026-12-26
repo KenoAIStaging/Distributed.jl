@@ -2407,6 +2407,109 @@ begin
     end
 end
 
+# A message to a worker that doesn't read is never complete. Removing the worker must not wait for it.
+@testset "remove a worker while sending to it" begin
+    worker = Distributed.worker_from_id(only(addprocs(1)))
+    process = worker.config.process
+    try
+        remote_do(worker.id) do
+            # This process will get a SIGQUIT, see above
+            redirect_stderr(devnull)
+            Sys.isunix() && ccall(:setrlimit, Cint, (Cint, Ref{NTuple{2,Int64}}), 4, (0, 0))
+            while true
+                Libc.systemsleep(0.01)
+            end
+        end
+        call = @async remotecall_fetch(length, worker.id, zeros(8 * 10^6))
+        unsent() = ccall(:uv_stream_get_write_queue_size, Csize_t, (Ptr{Cvoid},), worker.w_stream.handle)
+        @test timedwait(() -> unsent() > 0, 60) === :ok
+
+        removal = @async rmprocs(worker.id; waitfor=1)
+        @test timedwait(() -> istaskdone(removal), 60) === :ok
+        @test_throws "not terminated after 1 seconds" istaskdone(removal) && throw(removal.result)
+        @test !istaskdone(call)
+
+        # the signals are sent although `exit` can't be
+        @async kill(worker.manager, worker.id, worker.config; exit_timeout=1, profile_wait=1)
+        @test timedwait(() -> process_exited(process), 60) === :ok
+        @test timedwait(() -> istaskfailed(call), 60) === :ok
+    finally
+        process_running(process) && kill(process, Base.SIGKILL)
+    end
+
+    # The same when the process exits. With `-e`, ^C would be an exception.
+    mktempdir() do dir
+        @testset for by_signal in (Sys.iswindows() ? (false,) : (false, true))
+            file = joinpath(dir, "read$by_signal")
+            script = joinpath(dir, "script.jl")
+            write(script, """
+                using Distributed
+                pid = only(addprocs(1))
+                a = zeros(8 * 10^6)
+                remotecall_fetch(length, pid, a)
+                remote_do(pid) do
+                    redirect_stderr(devnull)  # losing the connection is an error
+                    while !isfile($(repr(file)))
+                        Libc.systemsleep(0.01)
+                    end
+                end
+                println("sending")
+                $(by_signal ? "" : "@async") remotecall_fetch(length, pid, a)
+                sleep(1)
+                exit(7)
+                """)
+            err = joinpath(dir, "stderr")
+            process = open(pipeline(`$test_exename $test_exeflags $script`; stderr=err))
+            try
+                @test readuntil(process, "sending\n") == ""
+                if by_signal
+                    sleep(1)
+                    kill(process, Base.SIGINT)
+                end
+                @test timedwait(() -> process_exited(process), 60) === :ok
+                @test by_signal ? process.termsignal == Base.SIGINT : process.exitcode == 7
+                by_signal || @test occursin("Forcibly interrupting busy workers", read(err, String))
+            finally
+                process_running(process) && kill(process, Base.SIGKILL)
+                touch(file)  # so that the worker ends
+                close(process)
+            end
+        end
+    end
+
+    # exit hooks on top of the task that sends the message: there is nothing to wait for
+    worker = Distributed.worker_from_id(only(addprocs(1)))
+    remotecall_wait(() -> redirect_stderr(devnull), worker.id)  # losing the connection is an error
+    @test_logs min_level=Base.CoreLogging.Warn begin
+        @lock worker.w_stream Distributed.terminate_all_workers()
+    end
+    @test timedwait(() -> process_exited(worker.config.process), 60) === :ok
+
+    # The task that tells a worker about dropped references can wait for the same lock. The exit doesn't
+    # wait for that task then.
+    process = open(`$test_exename $test_exeflags -e '
+        using Distributed
+        pid = only(addprocs(1))
+        remotecall_wait(() -> redirect_stderr(devnull), pid)
+        lock(Distributed.worker_from_id(pid).w_stream)
+        finalize(Future(pid))
+        sleep(1)
+        exit(7)'`)
+    @test timedwait(() -> process_exited(process), 60) === :ok
+    @test process_exited(process) && process.exitcode == 7
+    process_running(process) && kill(process, Base.SIGKILL)
+    close(process)
+
+    # an interrupt of `rmprocs` ends only the wait
+    pid = only(addprocs(1))
+    source = Base.CancellationTokenSource()
+    Base.cancel!(source)
+    Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+        @test_throws Base.CancellationRequest rmprocs(pid)
+    end
+    @test timedwait(() -> pid in Distributed.map_del_wrkr, 60) === :ok
+end
+
 # Test that a worker doesn't outlive its connection to master. The misbehaving master is simulated here.
 let io = Distributed.launch_local_worker(; exename=test_exename)
     try

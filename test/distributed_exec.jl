@@ -1473,9 +1473,12 @@ launch(m::FailFirstConnect, params::Dict, launched::Array, c::Condition) = launc
 manage(m::FailFirstConnect, id::Integer, config::WorkerConfig, op::Symbol) = manage(m.lm, id, config, op)
 function Distributed.connect(m::FailFirstConnect, pid::Int, config::WorkerConfig)
     if !Threads.atomic_xchg!(m.failed, true)
-        # give the other workers time to start waiting on this one
-        sleep(10)
-        kill(config.process)
+        try
+            # give the other workers time to start waiting on this one
+            sleep(10)
+        finally
+            kill(config.process)
+        end
         error("simulated connection failure")
     end
     return Distributed.connect(m.lm, pid, config)
@@ -1498,6 +1501,63 @@ end
         @test all(p -> remotecall_fetch(myid, p) == p, added)
         rmprocs(added)
     end
+end
+
+# ^C cancels everything that the current evaluation has started. That must not include the tasks
+# that serve the workers it has added.
+@testset "cancel the evaluation that added workers" begin
+    output = Channel{String}(Inf)
+    Distributed.worker_output_hook[] = (ident, line) -> (put!(output, line); line)
+    source = Base.CancellationTokenSource()
+    a, b, c = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+        addprocs_with_testenv(3)
+    end
+    Base.cancel!(source)
+    @test remotecall_fetch(+, a, 40, 2) == 42
+    @test [a, b, c] ⊆ workers()
+    remotecall_wait(println, a, "output after cancellation")
+    @test timedwait(() -> isready(output), 60) === :ok
+    Distributed.worker_output_hook[] = nothing
+
+    # The same for connections between workers. `c` opens them during a request, which is interrupted
+    # after `c` has connected to `a`, and while it connects to `b`. On Windows, `interrupt` ends `c`.
+    if !Sys.iswindows()
+        ready = RemoteChannel()
+        for (peer, connect_time) in ((a, 0), (b, 3))
+            remotecall_wait(c) do
+                @eval function Distributed.connect(m::Distributed.DefaultClusterManager, pid::Int, config::WorkerConfig)
+                    $connect_time > 0 && put!($ready, true)
+                    sleep($connect_time)
+                    return invoke(Distributed.connect, Tuple{ClusterManager, Int, WorkerConfig}, m, pid, config)
+                end
+            end
+            request = @async remotecall_fetch(c) do
+                remotecall_fetch(myid, peer)
+                put!(ready, true)
+                sleep(60)
+            end
+            take!(ready)
+            interrupt(c)
+            @test_throws "CancellationRequest" fetch(request)
+            @test remotecall_fetch(() -> remotecall_fetch(myid, peer), c) == peer
+        end
+    end
+    rmprocs(a, b, c)
+end
+
+@testset "cancel addprocs" begin
+    before = workers()
+    source = Base.CancellationTokenSource()
+    t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+        @async addprocs_with_testenv(FailFirstConnect(2))
+    end
+    # one worker is connected, but still has to wait for the other one
+    @test timedwait(() -> workers() != before, 60) === :ok
+    process = Distributed.worker_from_id(only(setdiff(workers(), before))).config.process
+    Base.cancel!(source)
+    @test_throws TaskFailedException wait(t)
+    @test workers() == before
+    kill(process, Base.SIGKILL)
 end
 
 testruns = Any[]

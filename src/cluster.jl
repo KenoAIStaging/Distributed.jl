@@ -190,7 +190,8 @@ function exec_conn_func(w::Worker)
         f = notnothing(w.conn_func)
         # Will be called if some other task tries to connect at the same time.
         w.conn_func = () -> wait_for_conn(w)
-        f()
+        # shielded from cancellation: later calls need the connection, too
+        Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
     catch e
         w.conn_func = () -> throw(e)
         rethrow()
@@ -353,7 +354,15 @@ const worker_output_hook = Ref{Union{Nothing, Function}}(nothing)
 const _worker_output_prefix = " From worker "
 
 function redirect_worker_output(ident, stream)
-    t = @async while !eof(stream)
+    # shielded from cancellation: the worker outlives the evaluation that adds it
+    t = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+        @async relay_worker_output(ident, stream)
+    end
+    errormonitor(t)
+end
+
+function relay_worker_output(ident, stream)
+    while !eof(stream)
         line = readline(stream)
         if startswith(line, _worker_output_prefix)
             # stdout's of "additional" workers started from an initial worker on a host are not available
@@ -376,7 +385,6 @@ function redirect_worker_output(ident, stream)
             end
         end
     end
-    errormonitor(t)
 end
 
 struct LaunchWorkerError <: Exception
@@ -732,6 +740,36 @@ function create_worker(manager::ClusterManager, wconfig::WorkerConfig)
     # Also calls `wait_connected` on TCP streams.
     process_messages(w.r_stream, w.w_stream, false)
 
+    try
+        send_join_msg(w, wconfig, ntfy_oid, timeout)
+    catch
+        # Interrupted, or the peers did not connect. Nobody can use the worker without the join
+        # message, so close the connection. The task started above then deregisters the worker.
+        Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+            yield() # that task fails early if the stream is closed before it starts
+            if (@atomic w.state) === W_CONNECTED
+                set_worker_state(w, W_TERMINATING)
+                close(w.r_stream)
+                close(w.w_stream)
+            end
+        end
+        rethrow()
+    end
+
+    @async manage(w.manager, w.id, w.config, :register)
+
+    # wait for rr_ntfy_join with timeout
+    if timedwait(() -> isready(rr_ntfy_join), timeout) === :timed_out
+        error("worker did not connect within $timeout seconds")
+    end
+    lock(client_refs) do
+        delete!(PGRP.refs, ntfy_oid)
+    end
+
+    return w.id
+end
+
+function send_join_msg(w::Worker, wconfig::WorkerConfig, ntfy_oid::RRID, timeout)
     # send address information of all workers to the new worker.
     # Cluster managers set the address of each worker in `WorkerConfig.connect_at`.
     # A new worker uses this to setup an all-to-all network if topology :all_to_all is specified.
@@ -805,18 +843,6 @@ function create_worker(manager::ClusterManager, wconfig::WorkerConfig)
     enable_threaded_blas = something(wconfig.enable_threaded_blas, false)
     join_message = JoinPGRPMsg(w.id, all_locs, PGRP.topology, enable_threaded_blas, isclusterlazy())
     send_msg_now(w, MsgHeader(RRID(0,0), ntfy_oid), join_message)
-
-    @async manage(w.manager, w.id, w.config, :register)
-
-    # wait for rr_ntfy_join with timeout
-    if timedwait(() -> isready(rr_ntfy_join), timeout) === :timed_out
-        error("worker did not connect within $timeout seconds")
-    end
-    lock(client_refs) do
-        delete!(PGRP.refs, ntfy_oid)
-    end
-
-    return w.id
 end
 
 

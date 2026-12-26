@@ -757,6 +757,9 @@ It is called on the master process, by [`rmprocs`](@ref).
 It should cause the remote worker specified by `pid` to exit.
 `kill(manager::ClusterManager.....)` executes a remote `exit()`
 on `pid`.
+
+`rmprocs` calls it in a separate task for each worker, and doesn't wait for it longer than the
+`waitfor` of `rmprocs`.
 """
 function kill(manager::ClusterManager, pid::Int, config::WorkerConfig)
     remote_do(exit, pid)
@@ -771,8 +774,7 @@ end
 
 function kill(manager::LocalManager, pid::Int, config::WorkerConfig; profile_wait = 6, exit_timeout = 15, term_timeout = 15)
     # profile_wait = 6 is 1s for profile, 5s for the report to show
-    # First, try sending `exit()` to the remote over the usual control channels
-    remote_do(exit, pid)
+    w = worker_from_id(pid)  # throws if the worker is gone
 
     timer_task = @async begin
         sleep(exit_timeout)
@@ -798,5 +800,13 @@ function kill(manager::LocalManager, pid::Int, config::WorkerConfig; profile_wai
         end
     end
     errormonitor(timer_task)
+
+    # First, try sending `exit()` to the remote over the usual control channels. If another message is
+    # being sent and the worker doesn't read, this waits until a signal from above ends the worker.
+    try
+        remote_do(exit, w)
+    catch
+        # the connection is broken, so the worker exits anyway, or gets the signals
+    end
     return nothing
 end

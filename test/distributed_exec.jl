@@ -2027,32 +2027,60 @@ end
     @test [a, b, c] ⊆ workers()
     remotecall_wait(println, a, "output after cancellation")
     @test timedwait(() -> isready(output), 60) === :ok
-    Distributed.worker_output_hook[] = nothing
 
-    # The same for connections between workers. `c` opens them during a request, which is interrupted
-    # after `c` has connected to `a`, and while it connects to `b`. On Windows, `interrupt` ends `c`.
+    # The same for connections between workers. The one with the higher pid opens them, during the
+    # first request that needs them. The request is interrupted after `c` has connected to `a`, while
+    # `c` connects to `b`, and while `b` connects to `a`. On Windows, `interrupt` ends the worker.
     if !Sys.iswindows()
         ready = RemoteChannel()
-        for (peer, connect_time) in ((a, 0), (b, 3))
-            remotecall_wait(c) do
+        for (pid, peer, connect_time) in ((c, a, 0), (c, b, 3), (a, b, 3))
+            remotecall_wait(max(pid, peer)) do
                 @eval function Distributed.connect(m::Distributed.DefaultClusterManager, pid::Int, config::WorkerConfig)
                     $connect_time > 0 && put!($ready, true)
                     sleep($connect_time)
                     return invoke(Distributed.connect, Tuple{ClusterManager, Int, WorkerConfig}, m, pid, config)
                 end
             end
-            request = @async remotecall_fetch(c) do
+            request = @async remotecall_fetch(pid) do
                 remotecall_fetch(myid, peer)
                 put!(ready, true)
                 sleep(60)
             end
             take!(ready)
-            interrupt(c)
+            interrupt(pid)
             @test_throws "CancellationRequest" fetch(request)
-            @test remotecall_fetch(() -> remotecall_fetch(myid, peer), c) == peer
+            @test remotecall_fetch(() -> remotecall_fetch(myid, peer), pid) == peer
         end
+
+        # only the requests have failed
+        remotecall_wait(println, a, "end of output")
+        lines = String[]
+        @test timedwait(60) do
+            while isready(output)
+                push!(lines, take!(output))
+            end
+            return "end of output" in lines
+        end === :ok
+        @test filter(contains("UNHANDLED TASK ERROR"), lines) == []
     end
+    Distributed.worker_output_hook[] = nothing
     rmprocs(a, b, c)
+end
+
+# Process 1 connects to all workers unasked. It must not ask itself to do so, over and over.
+@testset "call a worker before it is connected" begin
+    pids() = collect(keys(Distributed.map_pid_wrkr))
+    before = pids()
+    t = @async addprocs_with_testenv(1)
+    @test timedwait(() -> pids() != before, 60; pollint=0.001) === :ok
+    pid = only(setdiff(pids(), before))
+    @test (@atomic Distributed.worker_from_id(pid).state) === Distributed.W_CREATED
+    @test_nowarn begin
+        @test remotecall_fetch(myid, pid) == pid
+        @test fetch(t) == [pid]
+        @test remotecall_fetch(myid, pid) == pid
+    end
+    rmprocs(pid)
 end
 
 @testset "cancel addprocs" begin

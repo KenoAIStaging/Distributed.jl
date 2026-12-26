@@ -180,12 +180,15 @@ function check_worker_state(w::Worker)
         else
             w.ct_time = time()
             if myid() > w.id
-                t = @async exec_conn_func(w)
-            else
+                errormonitor(@async exec_conn_func(w))
+            elseif myid() != 1 # which connects to each worker in `create_worker`, unasked
                 # route request via node 1
-                t = @async remotecall_fetch((p,to_id) -> remotecall_fetch(exec_conn_func, p, to_id), 1, w.id, myid())
+                # shielded from cancellation: `w` connects anyway, and later calls need the connection, too
+                t = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+                    @async remotecall_fetch((p,to_id) -> remotecall_fetch(exec_conn_func, p, to_id), 1, w.id, myid())
+                end
+                errormonitor(t)
             end
-            errormonitor(t)
             wait_for_conn(w)
         end
     end

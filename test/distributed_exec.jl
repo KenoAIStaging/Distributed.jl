@@ -1189,8 +1189,56 @@ end
 rc_unbuffered_other = RemoteChannel(()->Channel{Int}(0), id_other)
 close(rc_unbuffered_other)
 try; take!(rc_unbuffered_other); catch; end
-@test !remotecall_fetch(rc -> islocked(Distributed.lookup_ref(remoteref_id(rc)).synctake),
+@test !remotecall_fetch(rc -> islocked(Distributed.lookup_ref(remoteref_id(rc)).synctake.cond_take),
                         id_other, rc_unbuffered_other)
+
+# The same two issues with a store of another type
+@everywhere struct WrappedChannel{T} <: AbstractChannel{T}
+    c::Channel{T}
+end
+@everywhere Base.put!(w::WrappedChannel, v) = put!(w.c, v)
+@everywhere Base.take!(w::WrappedChannel) = take!(w.c)
+@everywhere Base.close(w::WrappedChannel) = close(w.c)
+let rc = RemoteChannel(() -> WrappedChannel(Channel{Vector{Int}}(0)))
+    a = zeros(Int, 10^5)
+    for i in 1:10
+        value = remotecall(rc -> take!(rc)[end], id_other, rc)
+        put!(rc, fill!(a, i))
+        fill!(a, 0)
+        @test fetch(value) == i
+    end
+    close(rc)
+    @test_throws RemoteException remotecall_fetch(take!, id_other, rc)
+    @test !islocked(Distributed.lookup_ref(remoteref_id(rc)).synctake)
+end
+
+# A local put! waits until its value is sent (issue #29932), but not for other remote tasks
+# that wait for a value: they may need the next put!
+@testset "put! on an unbuffered RemoteChannel while several tasks wait in take!" begin
+    # The calls of the worker arrive here in this order, so all wait when this returns
+    function start_remote_takes(rc, n)
+        takes = [remotecall(take!, id_other, rc) for _ in 1:n]
+        remotecall_fetch(+, id_other, 1, 1)
+        return takes
+    end
+    is_done(task) = timedwait(() -> istaskdone(task), 60) === :ok
+
+    rc = RemoteChannel(() -> Channel{Int}(0))
+    takes = start_remote_takes(rc, 3)
+    for i in 1:3
+        @test is_done(@async put!(rc, i))
+    end
+    @test sort(fetch.(takes)) == 1:3
+
+    rc = RemoteChannel(() -> Channel{Int}(0))
+    local_take = @async take!(rc)
+    yield()
+    takes = start_remote_takes(rc, 1)
+    @test is_done(@async put!(rc, 1))
+    @test fetch(local_take) == 1
+    @test is_done(@async put!(rc, 2))
+    @test fetch(only(takes)) == 2
+end
 
 # github PR #14456
 n = DoFullTest ? 6 : 5

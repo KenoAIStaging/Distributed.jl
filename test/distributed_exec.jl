@@ -1938,6 +1938,46 @@ syms = setup_syms(3, workers())
 clear!(syms, workers())
 test_clear(syms, workers())
 
+# A global that was cleared is sent again with the next call that uses it.
+global clr_a = [1, 2]
+global clr_s = "text"
+global clr_f = ()->(clr_a, clr_s)
+const clr_c = "const"
+@test remotecall_fetch(clr_f, id_other) == ([1, 2], "text")
+@test remotecall_fetch(()->clr_c, id_other) == "const"
+for clear in (()->clear!([:clr_a, :clr_s], id_other),
+              ()->clear!((:clr_a, :clr_s)),
+              # This clears the first two, although the constant can't be cleared.
+              ()->@test_throws CompositeException clear!([:clr_a, :clr_s, :clr_c], id_other))
+    clear()
+    @test remotecall_fetch(getfield, id_other, Main, :clr_a) === nothing
+    @test remotecall_fetch(clr_f, id_other) == ([1, 2], "text")
+    @test remotecall_fetch(()->clr_a, id_other) == [1, 2]
+end
+
+# But only once, and only to the processes where it was cleared.
+let other = first(filter(!=(id_other), workers()))
+    @test remotecall_fetch(clr_f, other) == ([1, 2], "text")
+    for p in (id_other, other)
+        @test remotecall_fetch(Core.eval, p, Main, :(clr_a[1] = 3)) == 3
+    end
+    @test remotecall_fetch(clr_f, id_other) == ([3, 2], "text")
+    clear!(:clr_a, id_other)
+    @test remotecall_fetch(clr_f, id_other) == ([1, 2], "text")
+    @test remotecall_fetch(clr_f, other) == ([3, 2], "text")
+end
+
+# The same if the global is used by an inner function, or by a function in the value of another one.
+global clr_g = x->sum(y->y * length(clr_a), x)
+global clr_h = [y->y * length(clr_a)]
+global clr_k = x->clr_h[1](x)
+@test remotecall_fetch(clr_g, id_other, [1, 2]) == 6
+@test remotecall_fetch(clr_k, id_other, 2) == 4
+clear!(:clr_a, id_other)
+@test remotecall_fetch(clr_g, id_other, [1, 2]) == 6
+clear!(:clr_a, id_other)
+@test remotecall_fetch(clr_k, id_other, 2) == 4
+
 # Test partial recovery from a deserialization error in CapturedException
 try
     expr = quote

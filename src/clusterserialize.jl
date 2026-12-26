@@ -324,10 +324,17 @@ identify the processes and the module in which global variables are to be
 reinitialized. Only those names found to be defined under `mod` are cleared.
 
 An exception is raised if a global constant is requested to be cleared.
+
+If the process that called `clear!` later makes a remote call that uses a cleared global under
+`Main`, it sends its own value again.
 """
 function clear!(syms, pids=workers(); mod=Main)
     @sync for p in pids
-        @async_unwrap remotecall_wait(clear_impl!, p, syms, mod)
+        @async_unwrap try
+            remotecall_wait(clear_impl!, p, syms, mod)
+        finally # some are cleared even if one of them can't be
+            mod === Main && forget_sent_globals(p, syms)
+        end
     end
 end
 clear!(sym::Symbol, pid::Int; mod=Main) = clear!([sym], [pid]; mod=mod)
@@ -336,3 +343,16 @@ clear!(syms, pid::Int; mod=Main) = clear!(syms, [pid]; mod=mod)
 
 clear_impl!(syms, mod::Module) = foreach(x->clear_impl!(x,mod), syms)
 clear_impl!(sym::Symbol, mod::Module) = isdefined(mod, sym) && @eval(mod, global $sym = nothing)
+
+# Drop the record of what was sent to process `p` for the globals `syms` of `Main`, so that
+# `syms_2b_sent` lists them again.
+function forget_sent_globals(p, syms)
+    w = get(map_pid_wrkr, p, nothing)
+    if w isa Worker && isdefined(w, :w_serializer)
+        @lock w.w_stream for sym in syms
+            # `p` still has the constants, they can't be cleared
+            sym isa Symbol && !isconst(Main, sym) && delete!(w.w_serializer.glbs_sent, sym)
+        end
+    end
+    return nothing
+end

@@ -259,7 +259,7 @@ end
 # lookup on a lock that `action` can re-enter from this task.
 function with_parked_ops(action, f::Future, ops)
     owner_entry() = remotecall_fetch(k->haskey(Distributed.PGRP.refs, k), f.where, remoteref_id(f))
-    l = f.where == myid() ? Distributed.client_refs : Distributed.worker_from_id(f.where).w_stream
+    l = f.where == myid() ? Distributed.client_refs : Distributed.worker_from_id(f.where).send_lock
     lock(l)
     ts = try
         ts = [@async op(f) for op in ops]
@@ -303,11 +303,10 @@ end
 
 # A remote put! holds the Future's lock until the owner replies. A cached copy of the Future
 # that the owner sends before that reply must not block the task that reads the reply.
-# The owner orders the two by holding its stream to us while it waits for the value.
+# The owner orders the two by holding the lock for messages to us while it waits for the value.
 let f = Future(wid1), started = RemoteChannel()
     t = remotecall(wid1, f, started, myid()) do f, started, caller
-        stream = Distributed.worker_from_id(caller).w_stream
-        @lock stream begin
+        @lock Distributed.worker_from_id(caller).send_lock begin
             put!(started, true)
             fetch(f)
             remote_do(identity, caller, f)
@@ -1492,6 +1491,102 @@ let v = collect(1:10^5)
     _, msg = Distributed.read_msg(io, Distributed.ClusterSerializer(io))
     @test msg.value == (1:10^5, 1)
     @test eof(io)
+end
+
+# A call that is interrupted while its message is being sent ends, and the message is still sent whole
+@testset "interrupted while sending" begin
+    # Returns when `pid`, which doesn't read until `file` exists, has got only a part of the message
+    function start_large_call(pid, file)
+        remote_do(pid) do
+            while !isfile(file)
+                Libc.systemsleep(0.01)
+            end
+            rm(file)
+        end
+        source = Base.CancellationTokenSource()
+        call = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            @async remotecall_fetch(length, pid, zeros(8 * 10^6))
+        end
+        stream = Distributed.worker_from_id(pid).w_stream
+        unsent() = ccall(:uv_stream_get_write_queue_size, Csize_t, (Ptr{Cvoid},), stream.handle)
+        @test timedwait(() -> unsent() > 0, 60) === :ok
+        return call, source
+    end
+    mktempdir() do dir
+        file = joinpath(dir, "read")
+        pid = only(addprocs_with_testenv(1))
+        @testset for by_token in (true, false)
+            call, source = start_large_call(pid, file)
+            by_token ? Base.cancel!(source) : schedule(call, InterruptException(); error=true)
+            @test timedwait(() -> istaskdone(call), 60) === :ok
+            @test call.result isa (by_token ? Base.CancellationRequest : InterruptException)
+            next = @async remotecall_fetch(+, pid, 40, 2)
+            touch(file)
+            @test timedwait(() -> istaskdone(next), 60) === :ok
+            @test istaskdone(next) && fetch(next) == 42
+        end
+
+        # interrupted before anything is sent: `f` doesn't count as sent
+        f = () -> :arrived
+        source = Base.CancellationTokenSource()
+        Base.cancel!(source)
+        Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            @test_throws Base.CancellationRequest remotecall_fetch(f, pid)
+        end
+        @test remotecall_fetch(f, pid) === :arrived
+        rmprocs(pid)
+
+        # `rmprocs` doesn't wait for the rest of the message, whether it is called before or after
+        # the interrupt
+        @testset for rmprocs_first in (true, false)
+            pid = only(addprocs_with_testenv(1))
+            worker = Distributed.worker_from_id(pid)
+            remotecall_wait(() -> redirect_stderr(devnull), pid)  # the lost connection is expected
+            call, source = start_large_call(pid, file)
+            if rmprocs_first
+                removal = @async rmprocs(pid)
+                @test timedwait(() -> (@atomic worker.state) === Distributed.W_TERMINATING, 60) === :ok
+            end
+            Base.cancel!(source)
+            @test_throws TaskFailedException wait(call)
+            rmprocs_first || (removal = @async rmprocs(pid))
+            @test timedwait(() -> istaskdone(removal), 60) === :ok
+            @test !(pid in procs())
+            touch(file)
+            @test timedwait(() -> !isfile(file), 60) === :ok
+        end
+
+        # ^C ends a script that is sending, although the exit hooks run in the task that writes the
+        # message (with `-e`, ^C would be an exception instead)
+        if !Sys.iswindows()
+            script = joinpath(dir, "script.jl")
+            write(script, """
+                using Distributed
+                pid = only(addprocs(1))
+                a = zeros(8 * 10^6)
+                remotecall_fetch(length, pid, a)
+                remote_do(pid) do
+                    while !isfile($(repr(file)))
+                        Libc.systemsleep(0.01)
+                    end
+                end
+                println("sending")
+                remotecall_fetch(length, pid, a)
+                """)
+            process = open(pipeline(`$test_exename $test_exeflags $script`; stderr=devnull))
+            try
+                @test readuntil(process, "sending\n") == ""
+                sleep(1)
+                kill(process, Base.SIGINT)
+                sleep(1)
+                touch(file)
+                @test timedwait(() -> process_exited(process), 60) === :ok
+            finally
+                process_running(process) && kill(process, Base.SIGKILL)
+                close(process)
+            end
+        end
+    end
 end
 
 # Test the behaviour of remotecall(f, ::AbstractWorkerPool), this should
@@ -2978,13 +3073,15 @@ end
         end
     end
 
-    # exit hooks on top of the task that sends the message: there is nothing to wait for
-    worker = Distributed.worker_from_id(only(addprocs(1)))
-    remotecall_wait(() -> redirect_stderr(devnull), worker.id)  # losing the connection is an error
-    @test_logs min_level=Base.CoreLogging.Warn begin
-        @lock worker.w_stream Distributed.terminate_all_workers()
+    # exit hooks on top of the task that writes the message, or of its caller: there is nothing to wait for
+    for held_lock in (:w_stream, :send_lock)
+        worker = Distributed.worker_from_id(only(addprocs(1)))
+        remotecall_wait(() -> redirect_stderr(devnull), worker.id)  # losing the connection is an error
+        @test_logs min_level=Base.CoreLogging.Warn begin
+            @lock getproperty(worker, held_lock) Distributed.terminate_all_workers()
+        end
+        @test timedwait(() -> process_exited(worker.config.process), 60) === :ok
     end
-    @test timedwait(() -> process_exited(worker.config.process), 60) === :ok
 
     # The task that tells a worker about dropped references can wait for the same lock. The exit doesn't
     # wait for that task then.

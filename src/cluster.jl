@@ -112,6 +112,10 @@ mutable struct Worker
     @atomic state::WorkerState
     ct_time::Float64        # creation time
     conn_func::Any          # used to setup connections lazily
+    send_lock::ReentrantLock # held to serialize and send a message
+    # the task that writes the last message, what cancels it, and whether its caller was interrupted
+    # and does not wait for it any more; `nothing` once the caller knows that the task is done
+    @atomic pending_send::Union{Nothing, Tuple{Task, Base.CancellationTokenSource, Bool}}
 
     r_stream::IO
     w_stream::IO
@@ -143,7 +147,8 @@ mutable struct Worker
         if haskey(map_pid_wrkr, id)
             return map_pid_wrkr[id]
         end
-        w=new(id, ReentrantLock(), [], [], false, W_CREATED, time(), conn_func)
+        w=new(id, ReentrantLock(), [], [], false, W_CREATED, time(), conn_func,
+              ReentrantLock(), nothing)
         w.initialized = Event()
         register_worker(w)
         w
@@ -1438,9 +1443,10 @@ function terminate_all_workers()
         w isa Worker && isdefined(w, :w_stream) || continue
         stream = w.w_stream
         stream isa LibuvSocket || continue
-        if stream.lock.locked_by === current_task()
+        if stream.lock.locked_by === current_task() || w.send_lock.locked_by === current_task()
             # A signal such as ^C ends the process, and this runs on top of a task that was sending a
-            # message. The rest of it is never sent, so the worker couldn't read another one.
+            # message, or of its caller, which waits for that task and never gives up the lock. The
+            # rest of the message is never sent, so the worker couldn't read another one.
             set_worker_state(w, W_TERMINATING)
             cut_off(stream)
         else

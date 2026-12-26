@@ -431,7 +431,7 @@ end
 function forget_sent_globals(p, syms)
     w = get(map_pid_wrkr, p, nothing)
     if w isa Worker && isdefined(w, :w_serializer)
-        @lock w.w_stream for sym in syms
+        @lock w.send_lock for sym in syms
             # `p` still has the constants, they can't be cleared
             sym isa Symbol && !isconst(Main, sym) && delete!(w.w_serializer.glbs_sent, sym)
         end

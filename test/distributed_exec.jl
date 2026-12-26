@@ -653,6 +653,42 @@ let ch = RemoteChannel(() -> Channel(1))
     @test 10 == test_iteration_collect(ch)
 end
 
+# Iteration throws the exception that the channel was closed with, whether that happened
+# before or during the call of `iterate`. It ends after a plain `close` (JuliaLang/julia#50298)
+@everywhere struct CloseError <: Exception end
+@everywhere backing_channel(rc) = Distributed.lookup_ref(remoteref_id(rc)).c
+@testset "iterate a closed RemoteChannel of process $owner" for owner in (id_me, id_other)
+    close_with(rc, excp) = remotecall_fetch((rc, excp) -> close(backing_channel(rc), excp), owner, rc, excp)
+    is_waiting(rc) = remotecall_fetch(rc -> !isempty(backing_channel(rc).cond_take.waitq), owner, rc)
+    function outcome(rc)
+        try
+            iterate(rc)
+        catch ex
+            isa(ex, RemoteException) ? ex.captured.ex : ex
+        end
+    end
+    @testset "$excp" for (excp, expected) in (
+            InvalidStateException("closed", :closed) => nothing,
+            InvalidStateException("broken", :broken) => InvalidStateException("broken", :broken),
+            CloseError() => CloseError())
+        rc = RemoteChannel(() -> Channel(1), owner)
+        put!(rc, 1)
+        close_with(rc, excp)
+        @test outcome(rc) === (1, nothing)
+        @test outcome(rc) === expected
+
+        rc = RemoteChannel(() -> Channel(1), owner)
+        t = @async outcome(rc)
+        @test timedwait(() -> is_waiting(rc), 60) === :ok
+        close_with(rc, excp)
+        @test fetch(t) === expected
+    end
+    # That another channel was closed, which the producer read from, is an error, too
+    rc = RemoteChannel(() -> Channel(1), owner)
+    close_with(rc, RemoteException(CapturedException(InvalidStateException("closed", :closed), [])))
+    @test_throws RemoteException iterate(rc)
+end
+
 # Test isempty(::RemoteChannel). This should not modify the underlying
 # AbstractChannel, which Base's default implementation will do.
 let

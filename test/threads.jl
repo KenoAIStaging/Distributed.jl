@@ -63,6 +63,33 @@ isfailed(rr) = fetch_from_owner(istaskfailed, rr)
     rmprocs(procs_added)
 end
 
+# JuliaLang/julia#29932
+@testset "Reuse an array after put! on an unbuffered RemoteChannel" begin
+    owner, taker = addprocs(2; exeflags=(exeflags[1:end-1]..., "--threads=4"))
+    rc = RemoteChannel(() -> Channel{Vector{Int}}(0), owner)
+    nproducers, nvalues = 4, 500
+    producers = remotecall(owner) do
+        @sync for p in 1:nproducers
+            Threads.@spawn begin
+                a = zeros(Int, 10^4)
+                for i in 1:nvalues
+                    put!(rc, fill!(a, i))
+                    fill!(a, 0)
+                end
+            end
+        end
+    end
+    takers = [remotecall(taker) do
+                  map(_ -> (a = take!(rc); allequal(a) ? a[1] : 0), 1:(nproducers * nvalues ÷ 2))
+              end for _ in 1:2]
+    @test timedwait(() -> isready(producers), 60) === :ok
+    if isready(producers)
+        fetch(producers)
+        @test sort!(reduce(vcat, fetch.(takers))) == repeat(1:nvalues; inner=nproducers)
+    end
+    rmprocs(owner, taker)
+end
+
 @testset "Concurrent construction of one remote reference" begin
     pid = only(addprocs(1; exeflags=(exeflags[1:end-1]..., "--threads=4")))
     ndups = remotecall_fetch(pid) do

@@ -2,6 +2,15 @@
 
 # data stored by the owner of a remote reference
 def_rv_channel() = Channel(1)
+
+# The tasks that run a remote take! on an unbuffered Channel. Such a task ends once it has
+# sent the value to the caller, and a local put! waits for that. github issue #29932
+struct RemoteTakes
+    cond_take::Threads.Condition # of the channel; its lock guards `tasks`
+    tasks::Vector{Task}
+end
+RemoteTakes(c::Channel) = RemoteTakes(c.cond_take, Task[])
+
 mutable struct RemoteValue
     c::AbstractChannel
     clientset::BitSet # Set of workerids that have a reference to this channel.
@@ -10,9 +19,11 @@ mutable struct RemoteValue
 
     waitingfor::Int   # processor we need to hear from to fill this, or 0
 
-    synctake::Union{ReentrantLock, Nothing}  # A lock used to synchronize the
+    synctake::Union{RemoteTakes, ReentrantLock, Nothing}  # Used to synchronize the
                       # specific case of a local put! / remote take! on an
                       # unbuffered store. github issue #29932
+                      # It is a lock if the store is not a Channel, since it is not
+                      # known then which tasks wait for a value.
 
     function RemoteValue(c)
         c_is_buffered = false
@@ -24,7 +35,7 @@ mutable struct RemoteValue
         if c_is_buffered
             return new(c, BitSet(), 0, nothing)
         else
-            return new(c, BitSet(), 0, ReentrantLock())
+            return new(c, BitSet(), 0, c isa Channel ? RemoteTakes(c) : ReentrantLock())
         end
     end
 end
@@ -379,7 +390,7 @@ function handle_msg(msg::CallMsg{:call_fetch}, header, r_stream, w_stream, versi
         else
             deliver_result(w_stream, :call_fetch, header.notify_oid, v)
         end
-        nothing
+        nothing # end here: a local put! may wait for this task, see `RemoteTakes`
     end)
 end
 

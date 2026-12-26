@@ -840,10 +840,17 @@ put!(rv::RemoteValue, args...) = put!(rv.c, args...)
 function put_ref(rid, caller, args...)
     rv = lookup_ref(rid)
     put!(rv, args...)
-    if myid() == caller && rv.synctake !== nothing
+    synctake = rv.synctake
+    if myid() == caller && synctake !== nothing
         # Wait till a "taken" value is serialized out - github issue #29932
-        lock(rv.synctake::ReentrantLock)
-        unlock(rv.synctake::ReentrantLock)
+        if synctake isa RemoteTakes
+            for t in sending_tasks(synctake)
+                wait(t; throw=false)
+            end
+        else
+            lock(synctake)
+            unlock(synctake)
+        end
     end
     nothing
 end
@@ -862,6 +869,10 @@ put!(rr::RemoteChannel, args...) = (call_on_owner(put_ref, rr, myid(), args...);
 take!(rv::RemoteValue, args...) = take!(rv.c, args...)
 function take_ref(rid, caller, args...)
     rv = lookup_ref(rid)
+    if myid() != caller && rv.synctake isa RemoteTakes
+        return remote_take!(rv.synctake::RemoteTakes, rv.c, args...)
+    end
+
     synctake = false
     if myid() != caller && rv.synctake !== nothing
         # special handling for local put! / remote take! on unbuffered channel
@@ -885,6 +896,24 @@ function take_ref(rid, caller, args...)
         return SyncTake(v, rv)
     else
         return v
+    end
+end
+
+# `put_ref` must wait for the tasks that send a value, but not for those that still wait for
+# one, which may need the next `put!`. While a task waits, it is in the queue of the channel
+# and doesn't hold the lock. So whoever holds the lock can tell them apart.
+function remote_take!(takes::RemoteTakes, c, args...)
+    @lock takes.cond_take begin
+        filter!(!istaskdone, takes.tasks)
+        push!(takes.tasks, current_task())
+        return take!(c, args...)
+    end
+end
+
+function sending_tasks(takes::RemoteTakes)
+    return @lock takes.cond_take filter(takes.tasks) do t
+        w = @atomic t.waiting_on
+        !(w isa Base.WaitEntry && Base._find_slot(w, takes.cond_take) != 0)
     end
 end
 

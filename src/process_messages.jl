@@ -168,8 +168,9 @@ function deliver_result(sock::IO, msg, oid, value)
     try
         send_msg_now(sock, MsgHeader(oid), ResultMsg(val))
     catch e
-        # terminate connection in case of serialization error
-        # otherwise the reading end would hang
+        # The message could not be sent, or only a part of it. Terminate the connection, otherwise the
+        # reading end would hang. A result that cannot be serialized does not lead here: the caller
+        # gets the error (see `serialize_to_parts`).
         # a worker's stderr is a pipe to its master (see `start_worker`), so reporting can
         # itself throw EPIPE; the teardown below has to run either way
         try

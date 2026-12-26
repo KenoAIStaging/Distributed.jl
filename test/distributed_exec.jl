@@ -3373,6 +3373,23 @@ let io = Distributed.launch_local_worker(; exename=test_exename)
     end
 end
 
+# The same if the master is gone before it has connected, so that the worker waits for it in vain.
+let io = Distributed.launch_local_worker(; exename=test_exename,
+                                         env=Distributed.local_worker_env(Dict("JULIA_WORKER_TIMEOUT" => "2")))
+    try
+        Distributed.read_worker_host_port(io.out)
+        close(io)     # as above, reporting throws EPIPE
+
+        watchdog = Timer(_ -> kill(io, Base.SIGKILL), 60)   # never hang the suite on this
+        wait(io)
+        close(watchdog)
+        @test io.exitcode == 1
+    finally
+        process_running(io) && kill(io, Base.SIGKILL)
+        close(io)
+    end
+end
+
 # Run topology tests last after removing all workers, since a given
 # cluster at any time only supports a single topology.
 if nprocs() > 1

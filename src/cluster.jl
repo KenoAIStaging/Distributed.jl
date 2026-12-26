@@ -901,7 +901,11 @@ function check_master_connect()
             end
 
             if !haskey(map_pid_wrkr, 1)
-                print(stderr, "Master process (id 1) could not connect within $(timeout/1e9) seconds.\nexiting.\n")
+                # reporting may throw (see `deliver_result`); the exit below still runs
+                try
+                    print(stderr, "Master process (id 1) could not connect within $(timeout/1e9) seconds.\nexiting.\n")
+                catch
+                end
                 exit(1)
             end
         end

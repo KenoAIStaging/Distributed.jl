@@ -1868,6 +1868,41 @@ v = rand()
 @test remotecall_fetch(f2, id_other, v) == v
 @test remotecall_fetch(x->f2(x), id_other, v) == v
 
+# Changed globals are resent if only an anonymous function inside of the one that is sent uses them.
+global inner_v1 = 1
+global inner_v2 = [1]
+inner_glbs() = remotecall_fetch(x->sum(y->sum(z->z*inner_v1 + inner_v2[1], y), x), id_other, [[1, 2], [3]])
+@test inner_glbs() == 9
+inner_v1 = 10
+@test inner_glbs() == 63
+inner_v2 = [2]
+@test inner_glbs() == 66
+inner_v2[1] = 3
+@test inner_glbs() == 69
+
+# The inner function was sent before the outer one, or with another outer one.
+global inner_f = y->y*inner_v1
+global outer_f1 = @eval x->$inner_f(x)
+global outer_f2 = @eval x->$inner_f(x) + 1
+@test remotecall_fetch(inner_f, id_other, 1) == 10
+@test remotecall_fetch((f, g)->(f(1), g(1)), id_other, outer_f1, outer_f2) == (10, 11)
+inner_v1 = 20
+@test remotecall_fetch(outer_f2, id_other, 1) == 21
+inner_v1 = 30
+@test remotecall_fetch(outer_f1, id_other, 1) == 30
+
+# An unchanged global is still sent only once.
+global inner_tsc = TestSerCnt(zeros(10))
+for i in 1:5
+    @test remotecall_fetch(()->sum(i->inner_tsc.v[i], 1:10), id_other) == 0
+end
+@test testsercnt_d[objectid(inner_tsc)] == 1
+
+const inner_c = 2
+for i in 1:2
+    @test remotecall_fetch(x->sum(y->y*inner_c, x), id_other, [1, 2]) == 6
+end
+
 # consts
 const c1 = fill(1., 10)
 @test remotecall_fetch(()->c1, id_other) == c1

@@ -1692,6 +1692,19 @@ const c1 = fill(1., 10)
 @test remotecall_fetch(()->c1, id_other) == c1
 @test remotecall_fetch(()->isconst(Main, :c1), id_other)
 
+# Globals with the name of an export of Base, which the worker's Main has through `using`.
+global im = [1, 2]
+@test remotecall_fetch(()->im, id_other) == [1, 2]
+im = 3
+@test remotecall_fetch(()->im, id_other) === 3
+const cis = fill(1., 10)
+@test remotecall_fetch(()->cis, id_other) == cis
+@test remotecall_fetch(()->isconst(Main, :cis), id_other)
+# An explicit import can't be redefined, but the same value is ok.
+remotecall_wait(Core.eval, id_other, Main, :(import Base: cispi))
+const cispi = Base.cispi
+@test remotecall_fetch(()->cispi(1), id_other) == -1
+
 # Test same calls with local vars
 function wrapped_var_ser_tests()
     # bitstypes

@@ -7,7 +7,8 @@ module Distributed
 
 # imports for extension
 import Base: getindex, wait, put!, take!, fetch, isready, push!, length,
-             hash, ==, kill, close, isopen, showerror, iterate, IteratorSize
+             hash, ==, kill, close, isopen, showerror, iterate, IteratorSize,
+             write, unsafe_write
 
 # imports for use
 using Base: Process, Semaphore, JLOptions, buffer_writes, @async_unwrap,
@@ -15,7 +16,8 @@ using Base: Process, Semaphore, JLOptions, buffer_writes, @async_unwrap,
             julia_cmd, AsyncGenerator, acquire, release, invokelatest,
             shell_escape_posixly, shell_escape_csh,
             shell_escape_wincmd, escape_microsoft_c_args,
-            uv_error, something, notnothing, isbuffered, mapany, SizeUnknown
+            uv_error, something, notnothing, isbuffered, mapany, SizeUnknown,
+            SZ_UNBUFFERED_IO, wrap
 using Base.Threads: Event
 
 using Serialization, Sockets

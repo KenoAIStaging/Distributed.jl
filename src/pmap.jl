@@ -165,7 +165,7 @@ function remote_in_pmap(p::CachingPool, f)
         worker = take!(p)
         try
             c = cached_function(p, worker, f)
-            f_ref = !c.first && worker in checked ? c.ref : c
+            f_ref = c.sent && worker in checked ? c.ref : c
             y = remotecall_fetch(exec_from_cache, worker, f_ref, x)
             push!(checked, worker)
             return y

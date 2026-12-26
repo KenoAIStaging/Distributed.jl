@@ -6,7 +6,7 @@ using Serialization: deserialize_cycle, writetag,
 using Serialization.__deserialized_types__
 
 import Serialization: object_number, lookup_object_number, remember_object, reset_state,
-                      serialize_cycle
+                      serialize_cycle, serialize_array_data
 
 # A part of what is sent to a worker: the code of an anonymous function, the value of a global, or
 # the rest of a message. It records which globals have to be checked for changes.
@@ -36,10 +36,17 @@ mutable struct ClusterSerializer{I<:IO} <: AbstractSerializer
     part_starts::Vector{Tuple{Int, SentPart}}    # `counter` at each change of `part`
     glbs_checked::Set{Symbol}                    # Globals that have been checked for changes.
 
+    # What the current message changes in the fields above, for `forget_msg`.
+    msg_tnobjs::Vector{UInt64}                   # TypeName objects that it sends whole
+    msg_cached::Vector{Any}                      # `CachedFunction`s that it sends whole
+    # entries of glbs_sent before it
+    msg_glbs::Dict{Symbol, Union{Nothing, Tuple{UInt64, Any, SentPart, Bool}}}
+
     function ClusterSerializer{I}(io::I) where I<:IO
         s = new(io, 0, IdDict(), Int[], worker_id_from_socket(io),
             Set{UInt64}(), Dict{Symbol, Tuple{UInt64, Any, SentPart, Bool}}(), Dict{UInt64, SentPart}(),
-            false, SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}())
+            false, SentPart(false), Tuple{Int, SentPart}[], Set{Symbol}(),
+            UInt64[], Any[], Dict{Symbol, Union{Nothing, Tuple{UInt64, Any, SentPart, Bool}}}())
         return reset_state(s)
     end
 end
@@ -160,6 +167,7 @@ function serialize(s::ClusterSerializer, t::Core.TypeName)
     serialize(s, send_whole)
     write(s.io, identifier)
     if send_whole
+        push!(s.msg_tnobjs, identifier)
         # Track globals referenced in this anonymous function, and other anonymous functions
         # inside of it. This information is used to resend modified globals when we
         # only send the identifier.
@@ -240,6 +248,7 @@ function serialize_global_from_main(s::ClusterSerializer, sym)
 
     value = SentPart(false)
     taken = !s.in_result || myid() == 1
+    get!(s.msg_glbs, sym, get(s.glbs_sent, sym, nothing))
     s.glbs_sent[sym] = isbits(v) ? (UInt64(0), v, value, taken) :
         (hash(sym, hash(v)), WeakRef(v), value, taken)
 
@@ -311,6 +320,25 @@ function cleanup_tname_part(s::ClusterSerializer, identifier)
 end
 
 # TODO: cleanup from s.tn_obj_sent
+
+# If a message is not sent after all, what it was to bring must not count as sent.
+function forget_msg(s::ClusterSerializer)
+    for identifier in s.msg_tnobjs
+        delete!(s.tn_obj_sent, identifier)
+        cleanup_tname_part(s, identifier)
+    end
+    for c in s.msg_cached
+        c.sent = false
+    end
+    for (sym, sent_before) in s.msg_glbs
+        if sent_before === nothing
+            delete!(s.glbs_sent, sym)
+        else
+            s.glbs_sent[sym] = sent_before
+        end
+    end
+    return nothing
+end
 
 
 # Specialized serialize-deserialize implementations for CapturedException to partially

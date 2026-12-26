@@ -321,15 +321,17 @@ remote(p::AbstractWorkerPool, f) = (args...; kwargs...)->remotecall_fetch(f, p, 
 
 # What a call through a `CachingPool` sends for a function. The first call to a worker sends all of
 # `f`, and the worker keeps it in `ref`. Later calls send `ref` and the globals that have changed.
-struct CachedFunction
-    f::Any
-    ref::RemoteChannel
-    part::SentPart  # what was sent for `f`, to find the globals that it uses
-    first::Bool
+mutable struct CachedFunction
+    const f::Any
+    const ref::RemoteChannel
+    const part::SentPart  # what was sent for `f`, to find the globals that it uses
+    sent::Bool            # has a message to the worker brought `f`? See also `forget_msg`
 end
 
 function serialize(s::ClusterSerializer, c::CachedFunction)
-    if c.first
+    if !c.sent
+        c.sent = true
+        push!(s.msg_cached, c)
         prev = switch_part(s, c.part)
         serialize(s, (c.f, c.ref))
         switch_part(s, prev)
@@ -426,15 +428,10 @@ function exec_from_cache(f_ref::Tuple{Function, RemoteChannel}, args...; kwargs.
     f_ref[1](args...; kwargs...)
 end
 # Only if the worker is this process, see `serialize(::ClusterSerializer, ::CachedFunction)`.
-exec_from_cache(c::CachedFunction, args...; kwargs...) =
-    exec_from_cache(c.first ? (c.f, c.ref) : c.ref, args...; kwargs...)
+exec_from_cache(c::CachedFunction, args...; kwargs...) = c.f(args...; kwargs...)
 
-function cached_function(pool::CachingPool, worker::Int, f)
-    c = get(pool.map_obj2ref, (worker, f), nothing)
-    c === nothing || return c
-    ref, part = RemoteChannel(worker), SentPart(false)
-    pool.map_obj2ref[(worker, f)] = CachedFunction(f, ref, part, false)   # Add to tracker
-    return CachedFunction(f, ref, part, true)
+cached_function(pool::CachingPool, worker::Int, f) = get!(pool.map_obj2ref, (worker, f)) do
+    CachedFunction(f, RemoteChannel(worker), SentPart(false), false)
 end
 
 function remotecall_pool(rc_f, f, pool::CachingPool, args...; kwargs...)

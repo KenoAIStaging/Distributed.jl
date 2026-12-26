@@ -919,20 +919,17 @@ function getindex(r::RemoteChannel, args...)
 end
 
 function iterate(c::RemoteChannel, state=nothing)
-    if isopen(c) || isready(c)
-        try
-            return (take!(c), nothing)
-        catch e
-            if isa(e, InvalidStateException) ||
-                (isa(e, RemoteException) &&
-                isa(e.captured.ex, InvalidStateException) &&
-                e.captured.ex.state === :closed)
-                return nothing
-            end
-            rethrow()
+    # `take!` tells why a channel was closed, `isopen` does not: iteration ends
+    # after a plain `close`, but throws if the channel was closed with an exception.
+    try
+        return (take!(c), nothing)
+    catch e
+        # `take!` wraps what the owner throws if that is another process
+        ex = c.where != myid() && isa(e, RemoteException) ? e.captured.ex : e
+        if isa(ex, InvalidStateException) && ex.state === :closed
+            return nothing
         end
-    else
-        return nothing
+        rethrow()
     end
 end
 

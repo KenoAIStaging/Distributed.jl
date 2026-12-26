@@ -1275,6 +1275,7 @@ end
 @everywhere Base.put!(w::WrappedChannel, v) = put!(w.c, v)
 @everywhere Base.take!(w::WrappedChannel) = take!(w.c)
 @everywhere Base.close(w::WrappedChannel) = close(w.c)
+@everywhere Base.isready(w::WrappedChannel) = isready(w.c)
 let rc = RemoteChannel(() -> WrappedChannel(Channel{Vector{Int}}(0)))
     a = zeros(Int, 10^5)
     for i in 1:10
@@ -1314,6 +1315,47 @@ end
     @test fetch(local_take) == 1
     @test is_done(@async put!(rc, 2))
     @test fetch(only(takes)) == 2
+end
+
+# If the caller of a remote take! doesn't wait any more, the next value is for others
+@testset "take! on a RemoteChannel whose caller is gone" begin
+    function test_next_value(rc, producer)
+        is_there = timedwait(() -> isready(rc), 60) === :ok
+        @test is_there
+        if is_there
+            @test take!(rc) == 1
+            @test timedwait(() -> isready(producer), 60) === :ok
+        end
+    end
+
+    @testset "exited, Channel($size)" for size in (0, 10)
+        wid = only(addprocs_with_testenv(1))
+        rc = RemoteChannel(() -> Channel{Int}(size))
+        remotecall(take!, wid, rc)
+        remotecall_fetch(+, wid, 1, 1) # the owner gets the take! before the reply to this
+        rmprocs(wid)
+        test_next_value(rc, remotecall(put!, myid(), rc, 1))
+    end
+
+    @testset "interrupted, $(typeof(f()))" for f in (() -> Channel{Int}(10), () -> Channel{Int}(0),
+                                                     () -> WrappedChannel(Channel{Int}(0))),
+                                               by_token in (true, false)
+        rc = RemoteChannel(f, id_other)
+        source = Base.CancellationTokenSource()
+        t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            @async take!(rc)
+        end
+        yield()
+        remotecall_fetch(+, id_other, 1, 1)
+        # While this task holds the lock, only its own messages are sent. So the put! would overtake
+        # a message about the interrupt that another task has to send.
+        producer = @lock Distributed.worker_from_id(id_other).send_lock begin
+            by_token ? Base.cancel!(source) : schedule(t, InterruptException(); error=true)
+            @test_throws TaskFailedException wait(t)
+            remotecall(put!, id_other, rc, 1)
+        end
+        test_next_value(rc, producer)
+    end
 end
 
 # github PR #14456

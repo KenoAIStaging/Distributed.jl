@@ -171,6 +171,7 @@ end
 
 function deliver_result(sock::IO, msg, oid, value)
     #print("$(myid()) sending result $oid\n")
+    worker_id_from_socket(sock) == -1 && return nothing # the caller has exited
     if msg === :call_fetch || isa(value, RemoteException)
         val = value
     else
@@ -343,6 +344,10 @@ function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
         elseif !(wpid in map_del_wrkr)
             werr = worker_from_id(wpid)
             oldstate = @atomic werr.state
+            # End its `take!`s before this wakes `rmprocs`, because a `put!` can follow at once. What
+            # they return is dropped, as the streams are not registered any more.
+            unregister_worker_streams(werr)
+            cancel_takes(call -> call.whence == wpid)
             set_worker_state(werr, W_TERMINATED)
 
             # If unhandleable error occurred talking to pid 1, exit

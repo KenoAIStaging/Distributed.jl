@@ -942,13 +942,72 @@ function sending_tasks(takes::RemoteTakes)
     end
 end
 
+# What cancels the `take!`s that run here for other processes, by the id that the caller gave the call.
+# If the caller doesn't wait any more, its `take!` has to end, or it takes a value that nobody gets.
+const take_sources = Dict{RRID, Base.CancellationTokenSource}()
+const take_sources_lock = ReentrantLock()
+
+function cancellable_take_ref(rid, call::RRID, args...)
+    caller = call.whence
+    source = Base.CancellationTokenSource(Base.CANCEL_TOKEN[])
+    @lock take_sources_lock take_sources[call] = source
+    try
+        # `deregister_worker` cancels `source` if the caller exits after this
+        haskey(map_pid_wrkr, caller) || throw(ProcessExitedException(caller))
+        return Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            take_ref(rid, caller, args...)
+        end
+    finally
+        # shielded, as waiting for a lock throws in a cancelled scope
+        lock(take_sources_lock; cancel=nothing) do
+            delete!(take_sources, call)
+        end
+    end
+end
+
+function cancel_takes(f)
+    sources = @lock take_sources_lock [source for (call, source) in take_sources if f(call)]
+    foreach(Base.cancel!, sources)
+    return nothing
+end
+
+# Tell the owner that the caller of a `take!` was interrupted. The caller doesn't wait until this is
+# sent, because that can take long if the owner is busy. But no later message overtakes it.
+function abandon_take(w::Worker, call::RRID)
+    # shielded, as the caller's scope may be cancelled
+    Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+        @lock w.msg_lock push!(w.abandoned_takes, call)
+        @async try
+            send_msg(w, MsgHeader(), nothing)
+        catch
+            # the owner has exited, and the channel is gone
+        end
+    end
+    return nothing
+end
+
 """
     take!(rr::RemoteChannel, args...)
 
 Fetch value(s) from a [`RemoteChannel`](@ref) `rr`,
 removing the value(s) in the process.
+
+If the call is interrupted, or the calling process exits, while a value is on its way from the
+process that owns the channel, this value is lost.
 """
-take!(rr::RemoteChannel, args...) = call_on_owner(take_ref, rr, myid(), args...)::eltype(rr)
+function take!(rr::RemoteChannel, args...)
+    owner = rr.where
+    owner == myid() && return call_on_owner(take_ref, rr, owner, args...)::eltype(rr)
+    w = worker_from_id(owner)::Worker
+    call = RRID()
+    v = try
+        call_on_owner(cancellable_take_ref, rr, call, args...)
+    catch e
+        e isa Union{RemoteException, ProcessExitedException} || abandon_take(w, call)
+        rethrow()
+    end
+    return v::eltype(rr)
+end
 
 # close and isopen are not supported on Future
 

@@ -103,7 +103,7 @@ end
 @enum WorkerState W_CREATED W_CONNECTED W_TERMINATING W_TERMINATED W_UNKNOWN_STATE
 mutable struct Worker
     id::Int
-    msg_lock::ReentrantLock # guards `del_msgs`, `add_msgs`, `gcflag`, and the next two
+    msg_lock::ReentrantLock # guards `del_msgs`, `add_msgs`, `gcflag`, the next two, and `abandoned_takes`
     del_msgs::Array{Any,1} # XXX: Could del_msgs and add_msgs be Channels?
     add_msgs::Array{Any,1}
     # Numbers of messages that could not be read, until the next message is sent, see `handle_unread`:
@@ -119,6 +119,7 @@ mutable struct Worker
     # the task that writes the last message, what cancels it, and whether its caller was interrupted
     # and does not wait for it any more; `nothing` once the caller knows that the task is done
     @atomic pending_send::Union{Nothing, Tuple{Task, Base.CancellationTokenSource, Bool}}
+    abandoned_takes::Vector{RRID} # `take!`s that were interrupted here, but not yet in the process
 
     r_stream::IO
     w_stream::IO
@@ -151,7 +152,7 @@ mutable struct Worker
             return map_pid_wrkr[id]
         end
         w=new(id, ReentrantLock(), [], [], Int[], Int[], false, W_CREATED, time(), conn_func,
-              ReentrantLock(), nothing)
+              ReentrantLock(), nothing, RRID[])
         w.initialized = Event()
         register_worker(w)
         w
@@ -1355,17 +1356,22 @@ function register_worker_streams(w)
     map_sock_wrkr[w.w_stream] = w
 end
 
+function unregister_worker_streams(w)
+    isdefined(w, :r_stream) || return nothing
+    pop!(map_sock_wrkr, w.r_stream, nothing)
+    pop!(map_sock_wrkr, w.w_stream, nothing)
+    return nothing
+end
+
 deregister_worker(pid) = deregister_worker(PGRP, pid)
 function deregister_worker(pg, pid)
     pg.workers = filter(x -> !(x.id == pid), pg.workers)
     w = pop!(map_pid_wrkr, pid, nothing)
     if isa(w, Worker)
-        if isdefined(w, :r_stream)
-            pop!(map_sock_wrkr, w.r_stream, nothing)
-            if w.r_stream != w.w_stream
-                pop!(map_sock_wrkr, w.w_stream, nothing)
-            end
-        end
+        unregister_worker_streams(w)
+
+        # again, as more can have started since `message_handler_loop` did this
+        cancel_takes(call -> call.whence == pid)
 
         if myid() == 1 && (myrole() === :master) && isdefined(w, :config)
             # Notify the cluster manager of this workers death

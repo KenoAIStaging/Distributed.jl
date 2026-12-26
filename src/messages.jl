@@ -243,6 +243,36 @@ function serialize_to_parts(serializer::ClusterSerializer, header, msg)
     return take_parts!(buffer)
 end
 
+# The caller waits for a result, so if it cannot be serialized, send the error instead.
+function serialize_to_parts(serializer::ClusterSerializer, header, msg::ResultMsg)
+    value = msg.value
+    try
+        return @invoke serialize_to_parts(serializer, header, msg::Any)
+    catch e
+        if !(value isa RemoteException)
+            value = RemoteException(CapturedException(e, catch_backtrace()))
+        elseif !(value.captured.ex isa ErrorException)
+            # An exception that cannot be serialized. Send its text, as `e` alone doesn't tell why
+            # the call failed.
+            (; ex, processed_bt) = value.captured
+            text = string(exception_text(ex), "\n(text of an exception of type ", typeof(ex),
+                          " that cannot be serialized: ", exception_text(e), ")")
+            value = RemoteException(value.pid, CapturedException(ErrorException(text), processed_bt))
+        else
+            rethrow()  # not even a text can be sent
+        end
+        return serialize_to_parts(serializer, header, ResultMsg(value))
+    end
+end
+
+function exception_text(ex)
+    try
+        return invokelatest(sprint, showerror, ex; context=:limit=>true)
+    catch
+        return string(typeof(ex))
+    end
+end
+
 function send_msg_(w::Worker, header, msg, now::Bool)
     check_worker_state(w)
     if myid() != 1 && !isa(msg, IdentifySocketMsg) && !isa(msg, IdentifySocketAckMsg)

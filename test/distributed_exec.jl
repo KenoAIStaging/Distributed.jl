@@ -1419,6 +1419,58 @@ let bad = NotSerializable()
     @test remotecall_fetch(()->sum(unsent_v1), wrkr1) == 7
 end
 
+# A result that cannot be serialized: the caller gets an error, and the worker goes on.
+let running_task = ()->(t = @async sleep(60); yield(); t), pid = remotecall_fetch(getpid, wrkr1)
+    function test_remote_error(call, w, msgs...)
+        ex = (@test_throws RemoteException call()).value
+        @test ex.pid == w
+        @test ex.captured.ex isa ErrorException
+        @test all(msg->occursin(msg, ex.captured.ex.msg), msgs)
+        return ex
+    end
+    unserializable = "cannot serialize a running Task"
+    ch = RemoteChannel(wrkr1)
+    other = remotecall(take!, wrkr1, ch)
+
+    test_remote_error(()->remotecall_fetch(running_task, wrkr1), wrkr1, unserializable)
+    ref = remotecall(running_task, wrkr1)
+    test_remote_error(()->fetch(ref), wrkr1, unserializable)
+    test_remote_error(()->fetch(ref), wrkr1, unserializable)
+
+    # The call throws something that cannot be serialized
+    not_method = "MethodError: no method matching sqrt(::Task)"
+    for call in (remotecall_fetch, remotecall_wait, fetch∘remotecall)
+        ex = test_remote_error(()->call(()->sqrt(running_task()), wrkr1), wrkr1, not_method, unserializable)
+        @test !any(((frame, _),)->frame.func === :serialize, ex.captured.processed_bt)
+    end
+    expr = quote
+        struct NoErrorText <: Exception
+            task
+        end
+        Base.showerror(::IO, ::NoErrorText) = error("no text")
+        throw(NoErrorText($running_task()))
+    end
+    test_remote_error(()->remotecall_fetch(()->eval(expr), wrkr1), wrkr1, "NoErrorText", unserializable)
+
+    # Results for a worker, from this process and from another worker
+    for w in (myid(), wrkr2)
+        test_remote_error(w, unserializable) do
+            remotecall_fetch(wrkr1) do
+                try
+                    remotecall_fetch(running_task, w)
+                catch ex
+                    ex  # thrown again by the outer `remotecall_fetch`, as it is
+                end
+            end
+        end
+    end
+
+    put!(ch, :alive)
+    @test fetch(other) === :alive
+    @test remotecall_fetch(getpid, wrkr1) == pid
+    @test remotecall_fetch(p->remotecall_fetch(myid, p), wrkr1, wrkr2) == wrkr2
+end
+
 # Large arrays are sent without a copy
 let v = collect(1:10^5)
     m = Memory{Int}(undef, 10^5)

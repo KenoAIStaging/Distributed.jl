@@ -827,6 +827,22 @@ end
 # Start test for various kw arg combinations
 walk_args(1)
 
+# The result is the same as without `batch_size`, whichever elements fail at first
+@testset "pmap with batch_size if elements fail" begin
+    @testset for c in (1:4, [1 2; 3 4], (1, 2, 3, 4)), fails in (iseven, isinteger)
+        result = pmap(x -> fails(x) ? error("foobar") : x, c; on_error = e -> 0, batch_size = 2)
+        expected = map(x -> fails(x) ? 0 : x, c)
+        @test result == expected
+        @test typeof(result) == typeof(expected)
+    end
+
+    attempts = [RemoteChannel(() -> Channel{Bool}(1)) for _ in 1:4]
+    f = x -> isready(attempts[x]) ? x : (put!(attempts[x], true); error("first attempt"))
+    result = pmap(f, 1:4; retry_delays = [0.1], batch_size = 2)
+    @test result == 1:4
+    @test result isa Vector{Int}
+end
+
 include(joinpath(Sys.BINDIR, "..", "share", "julia", "test", "generic_map_tests.jl"))
 empty_pool = WorkerPool([myid()])
 pmap_fallback = (f, c...) -> pmap(f, empty_pool, c...)

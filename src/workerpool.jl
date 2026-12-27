@@ -77,7 +77,8 @@ function wp_local_put!(pool::AbstractWorkerPool, w::Int)
     # In case of default_worker_pool, the master is implicitly considered a worker, i.e.,
     # it is not present in pool.workers.
     # Confirm the that the worker is part of a pool before making it available.
-    w in pool.workers && put!(pool.channel, w)
+    # Shielded, as waiting for the lock of the channel throws in a cancelled scope.
+    w in pool.workers && Base.ScopedValues.@with(Base.CANCEL_TOKEN => nothing, put!(pool.channel, w))
     w
 end
 
@@ -146,15 +147,27 @@ function remotecall_pool(rc_f::typeof(remotecall), f, pool::AbstractWorkerPool, 
         rethrow()
     end
 
-    t = Threads.@spawn Threads.threadpool() try
-        wait(x)
-    catch # just wait, ignore errors here
-    finally
-        put!(pool, worker)
+    put_back_after(x, pool, worker)
+    return x
+end
+
+# Run `f` in a task that goes on if the caller is interrupted.
+shielded_task(f) = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+    Threads.@spawn :samepool f()
+end
+
+# Put `worker` back once the call has ended, also if the scope of the caller is cancelled before.
+function put_back_after(x::Future, pool::AbstractWorkerPool, worker)
+    t = shielded_task() do
+        try
+            wait(x)
+        catch # just wait, ignore errors here
+        finally
+            put!(pool, worker)
+        end
     end
     errormonitor(t)
-
-    return x
+    return nothing
 end
 
 # Check if pool is local or remote and forward calls if required.
@@ -177,31 +190,50 @@ for (func, rt) = ((:length, Int), (:isready, Bool), (:workers, Vector{Int}), (:n
     end
 end
 
+function push!(pool::WorkerPool, w::Int)
+    owner = pool.ref.where
+    owner == myid() && return wp_local_push!(pool, w)
+    return remotecall_fetch((ref, w)->wp_local_push!(fetch(ref).value, w), owner, pool.ref, w)
+end
+push!(pool::AbstractWorkerPool, w::Int) = wp_local_push!(pool, w)
+
+# If a call through a pool is interrupted, its worker must not get lost, but the caller shouldn't have
+# to wait for the owner of the pool either, which can be busy. So `take!` and `put!` call the owner in
+# a task that goes on.
+
 # If the caller doesn't wait any more, the owner must not take a worker that nobody would put back.
 function take!(pool::WorkerPool)
     owner = pool.ref.where
     owner == myid() && return wp_local_take!(pool)
-    return call_fetch(worker_from_id(owner)::Worker, (pool.ref,), (;); cancellable=true) do ref
-        cancellable_call(r -> wp_local_take!(fetch(r).value), ref; needs_caller=true)
-    end::Int
+    f = ref -> cancellable_call(r -> wp_local_take!(fetch(r).value), ref; needs_caller=true)
+    w = worker_from_id(owner)::Worker
+    oid = RRID()
+    Base.@cancel_check  # before the task, which is shielded
+    t = shielded_task(() -> call_fetch(f, w, (pool.ref,), (;); oid))
+    try
+        wait(t; throw=false)
+    catch
+        abandon_call(w, oid)
+        # The owner may take a worker before it learns of this. If it doesn't, `t` fails.
+        shielded_task(() -> put!(pool, fetch(t)::Int))
+        rethrow()
+    end
+    istaskfailed(t) && throw(t.result)
+    return t.result::Int
 end
 take!(pool::AbstractWorkerPool) = wp_local_take!(pool)
 
-for func = (:push!, :put!)
-    func_local = Symbol(string("wp_local_", func))
-    @eval begin
-        function ($func)(pool::WorkerPool, w::Int)
-            if pool.ref.where != myid()
-                return remotecall_fetch((ref, w)->($func_local)(fetch(ref).value, w), pool.ref.where, pool.ref, w)
-            else
-                return ($func_local)(pool, w)
-            end
-        end
-
-        # default impl
-        ($func)(pool::AbstractWorkerPool, w::Int) = ($func_local)(pool, w)
-    end
+# This also works in a cancelled scope, because an interrupted call puts its worker back at the end.
+function put!(pool::WorkerPool, w::Int)
+    owner = pool.ref.where
+    owner == myid() && return wp_local_put!(pool, w)
+    f = (ref, w)->wp_local_put!(fetch(ref).value, w)
+    t = shielded_task(() -> remotecall_fetch(f, owner, pool.ref, w))
+    wait(t; throw=false)
+    istaskfailed(t) && throw(t.result)
+    return t.result
 end
+put!(pool::AbstractWorkerPool, w::Int) = wp_local_put!(pool, w)
 
 
 """
@@ -457,9 +489,8 @@ end
 
 function remotecall_pool(rc_f, f, pool::CachingPool, args...; kwargs...)
     worker = take!(pool)
-    c = cached_function(pool, worker, f)
-
     try
+        c = cached_function(pool, worker, f)
         rc_f(exec_from_cache, worker, c, args...; kwargs...)
     finally
         put!(pool, worker)
@@ -470,22 +501,14 @@ end
 # before putting the worker back in the pool.
 function remotecall_pool(rc_f::typeof(remotecall), f, pool::CachingPool, args...; kwargs...)
     worker = take!(pool)
-    c = cached_function(pool, worker, f)
-
     x = try
+        c = cached_function(pool, worker, f)
         rc_f(exec_from_cache, worker, c, args...; kwargs...)
     catch
         put!(pool, worker)
         rethrow()
     end
 
-    t = Threads.@spawn Threads.threadpool() try
-        wait(x)
-    catch # just wait, ignore errors here
-    finally
-        put!(pool, worker)
-    end
-    errormonitor(t)
-
+    put_back_after(x, pool, worker)
     return x
 end

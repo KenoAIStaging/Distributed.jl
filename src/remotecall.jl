@@ -620,10 +620,10 @@ end
 remotecall_fetch(f, w::Worker, args...; kwargs...) = call_fetch(f, w, args, kwargs)
 
 # If `cancellable`, and this is interrupted, `w` is told to end the call, see `cancellable_call`.
-function call_fetch(f, w::Worker, args, kwargs; cancellable::Bool=false)
+# `oid` is the id by which `w` knows the call.
+function call_fetch(f, w::Worker, args, kwargs; cancellable::Bool=false, oid::RRID=RRID())
     # can be weak, because the program will have no way to refer to the Ref
     # itself, it only gets the result.
-    oid = RRID()
     rv = lookup_ref(oid)
     rv.waitingfor = w.id
     v = try

@@ -1345,9 +1345,12 @@ end
         end
     end
 
+    # Test that the only worker of the pool is there, and take it
     function test_pool(pool)
         t = @async take!(pool)
-        @test timedwait(() -> istaskdone(t), 60) === :ok
+        is_there = timedwait(() -> istaskdone(t), 60) === :ok
+        @test is_there
+        is_there || put!(pool, id_other) # for `t`
     end
 
     @testset "exited" begin
@@ -1376,13 +1379,13 @@ end
     # Interrupt `call`, which waits in the process `id_other`, and then call `next`. While this task
     # holds the lock, only its own messages are sent. So those of `next` would overtake a message about
     # the interrupt that another task has to send.
-    function interrupt_call(next, call; by_token)
+    function interrupt_call(next, call; by_token, is_waiting=() -> remotecall_fetch(+, id_other, 1, 1) == 2)
         source = Base.CancellationTokenSource()
         t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
             @async call()
         end
         yield()
-        remotecall_fetch(+, id_other, 1, 1)
+        @test timedwait(is_waiting, 60) === :ok
         @lock Distributed.worker_from_id(id_other).send_lock begin
             by_token ? Base.cancel!(source) : schedule(t, InterruptException(); error=true)
             @test_throws TaskFailedException wait(t)
@@ -1422,10 +1425,56 @@ end
         @test !isready(rc)
     end
 
-    @testset "interrupted, WorkerPool" for by_token in (true, false)
-        pool = remotecall_fetch(Core.eval, id_other, Main, :(pool_of_other = WorkerPool([$id_other])))
+    @testset "interrupted, WorkerPool of another process" begin
+        eval_other(ex) = remotecall_fetch(Core.eval, id_other, Main, ex)
+        pool = eval_other(:(pool_of_other = WorkerPool([$id_other])))
+        put_back = (Core.eval, id_other, Main, :(put!(pool_of_other, $id_other); nothing))
+        id_third = first(setdiff(workers(), id_other))
+        remotecall_fetch(remotecall_fetch, id_third, +, id_other, 1, 1) # connects them
+
         take!(pool)
-        interrupt_call(() -> put!(pool, id_other), () -> take!(pool); by_token)
+        is_waiting() = eval_other(:(!isempty(pool_of_other.channel.cond_take)))
+        @testset "take!" for by_token in (true, false)
+            interrupt_call(() -> remotecall(put_back...), () -> take!(pool); by_token, is_waiting)
+            test_pool(pool)
+            # The worker is put back, and given to this take!, before the owner learns of the interrupt
+            interrupt_call(() -> take!(pool); by_token, is_waiting) do
+                remotecall_wait(remotecall_wait, id_third, put_back...)
+            end
+            test_pool(pool)
+        end
+        put!(pool, id_other)
+
+        # The interrupted call doesn't wait until the message with the worker can be sent
+        @testset "$call" for call in (remotecall_fetch, remotecall_wait, remotecall)
+            eval_other(:(called = Channel{Int}(1); nothing))
+            args = (Core.eval, pool, Main, :(take!(called)))
+            is_called() = eval_other(:(!isempty(called.cond_take)))
+            interrupt_call(() -> nothing, () -> wait(call(args...)::Future); by_token=true, is_waiting=is_called)
+            # `remotecall` keeps the worker as long as it is busy
+            call === remotecall && @test !isready(pool)
+            eval_other(:(put!(called, 1)))
+            test_pool(pool)
+            put!(pool, id_other)
+        end
+    end
+
+    @testset "interrupted while a lock is taken, $PoolType" for PoolType in (WorkerPool, CachingPool)
+        pool = PoolType([id_other])
+        source = Base.CancellationTokenSource()
+        make_call(f, args...) = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            @async remotecall_fetch(f, pool, args...)
+        end
+        t = make_call(sleep, 1)
+        @test timedwait(() -> !isready(pool), 60) === :ok
+        lock(pool.channel)
+        Base.cancel!(source)
+        sleep(0.1)
+        unlock(pool.channel)
+        @test_throws TaskFailedException wait(t)
+        test_pool(pool)
+        put!(pool, id_other)
+        @lock Distributed.client_refs @test_throws TaskFailedException wait(make_call(+, 1, 1))
         test_pool(pool)
     end
 end

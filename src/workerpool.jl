@@ -161,7 +161,7 @@ end
 # NOTE: remotecall_fetch does it automatically, but this will be more efficient as
 # it avoids the overhead associated with a local remotecall.
 
-for (func, rt) = ((:length, Int), (:isready, Bool), (:workers, Vector{Int}), (:nworkers, Int), (:take!, Int), (:wait, Nothing))
+for (func, rt) = ((:length, Int), (:isready, Bool), (:workers, Vector{Int}), (:nworkers, Int), (:wait, Nothing))
     func_local = Symbol(string("wp_local_", func))
     @eval begin
         function ($func)(pool::WorkerPool)
@@ -176,6 +176,16 @@ for (func, rt) = ((:length, Int), (:isready, Bool), (:workers, Vector{Int}), (:n
         ($func)(pool::AbstractWorkerPool) = ($func_local)(pool)
     end
 end
+
+# If the caller doesn't wait any more, the owner must not take a worker that nobody would put back.
+function take!(pool::WorkerPool)
+    owner = pool.ref.where
+    owner == myid() && return wp_local_take!(pool)
+    return call_fetch(worker_from_id(owner)::Worker, (pool.ref,), (;); cancellable=true) do ref
+        cancellable_call(r -> wp_local_take!(fetch(r).value), ref; needs_caller=true)
+    end::Int
+end
+take!(pool::AbstractWorkerPool) = wp_local_take!(pool)
 
 for func = (:push!, :put!)
     func_local = Symbol(string("wp_local_", func))

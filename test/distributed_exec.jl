@@ -1329,6 +1329,11 @@ end
         end
     end
 
+    function test_pool(pool)
+        t = @async take!(pool)
+        @test timedwait(() -> istaskdone(t), 60) === :ok
+    end
+
     @testset "exited" begin
         wid = only(addprocs_with_testenv(1))
         channels = (Channel{Int}(0), Channel{Int}(10))
@@ -1337,7 +1342,10 @@ end
         put!(full, 1)
         foreach(rc -> remotecall(take!, wid, rc), rcs)
         remotecall(put!, wid, RemoteChannel(() -> full), 2)
-        waiting = (channels[1].cond_take, channels[2].cond_take, full.cond_put)
+        pool = WorkerPool([id_other])
+        take!(pool)
+        remotecall(take!, wid, pool)
+        waiting = (channels[1].cond_take, channels[2].cond_take, full.cond_put, pool.channel.cond_take)
         @test timedwait(() -> !any(isempty, waiting), 60) === :ok
         rmprocs(wid)
         for rc in rcs
@@ -1345,6 +1353,8 @@ end
         end
         @test take!(full) == 1
         @test timedwait(() -> isready(full), 60) === :ok && take!(full) == 2
+        put!(pool, id_other)
+        test_pool(pool)
     end
 
     # Interrupt `call`, which waits in the process `id_other`, and then call `next`. While this task
@@ -1394,6 +1404,13 @@ end
         end
         wait(new_channel)
         @test !isready(rc)
+    end
+
+    @testset "interrupted, WorkerPool" for by_token in (true, false)
+        pool = remotecall_fetch(Core.eval, id_other, Main, :(pool_of_other = WorkerPool([$id_other])))
+        take!(pool)
+        interrupt_call(() -> put!(pool, id_other), () -> take!(pool); by_token)
+        test_pool(pool)
     end
 end
 

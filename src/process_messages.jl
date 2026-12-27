@@ -267,7 +267,8 @@ function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
                             break
                         end
                     else
-                        boundary_idx = 1
+                        # this byte can be the first one of the boundary, which occurs only there in it
+                        boundary_idx = byte == MSG_BOUNDARY[1] ? 2 : 1
                     end
                 end
 

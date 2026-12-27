@@ -2260,6 +2260,24 @@ let io = Distributed.launch_local_worker(; exename=test_exename)
     end
 end
 
+# If a message cannot be read, the reader skips it, up to the boundary after it. That starts with the
+# byte of a 'y', which the message can also end with.
+@testset "unreadable message that ends with the first byte of the boundary" begin
+    pid = only(addprocs(1))
+    try
+        remotecall_wait(Core.eval, pid, Main, :(struct OnlyDefinedThere; x::Int; end))
+        for str in ("happx", "happy", "yyy", "y")
+            call = @async remotecall_fetch(Core.eval, pid, Main, :((OnlyDefinedThere(1), $str)))
+            @test timedwait(() -> istaskdone(call), 30) === :ok
+            @test istaskfailed(call)
+            next = @async remotecall_fetch(+, pid, 40, 2)
+            @test timedwait(() -> istaskdone(next), 30) === :ok && fetch(next) == 42
+        end
+    finally
+        rmprocs(pid)
+    end
+end
+
 # Run topology tests last after removing all workers, since a given
 # cluster at any time only supports a single topology.
 if nprocs() > 1

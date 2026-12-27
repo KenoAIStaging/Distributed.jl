@@ -67,7 +67,12 @@ function serialize(S::AbstractSerializer, pool::WorkerPool)
     serialize(S, pool.ref)
 end
 
-deserialize(S::AbstractSerializer, t::Type{T}) where {T<:WorkerPool} = T(deserialize(S))
+function deserialize(S::AbstractSerializer, t::Type{T}) where {T<:WorkerPool}
+    ref = deserialize(S)
+    # The process that owns the pool gets the pool itself, unless it has been garbage collected.
+    pool = ref.where == myid() && isready(ref) ? fetch(ref).value : nothing
+    return pool === nothing ? T(ref) : pool::T
+end
 
 wp_local_push!(pool::AbstractWorkerPool, w::Int) = (push!(pool.workers, w); put!(pool.channel, w); pool)
 wp_local_length(pool::AbstractWorkerPool) = length(pool.workers)

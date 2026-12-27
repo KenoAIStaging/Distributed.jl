@@ -879,6 +879,12 @@ wp = WorkerPool(2:3)
 @test fetch(remotecall(myid, wp)) in wp.workers
 @test_throws RemoteException fetch(remotecall(error, wp))
 
+# a pool that is sent back to the process that owns it
+@test remotecall_fetch(identity, id_other, wp) === wp
+w = take!(wp)
+@test remotecall_fetch(remotecall_fetch, id_other, put!, id_me, wp, w) == w
+@test timedwait(() -> Base.n_avail(wp.channel) == 2, 60) === :ok
+
 # wait on worker pool
 wp = WorkerPool(2:2)
 w = take!(wp)

@@ -303,7 +303,7 @@ function send_msg_(w::Worker, header, msg, now::Bool)
             @atomic w.pending_send = nothing
         end
         handle_unread(w, now)
-        opens_connection || send_abandoned_takes(w, now)
+        opens_connection || send_abandoned_calls(w, now)
         msg === nothing && return nothing
         send_parts(w, serialize_to_parts(w.w_serializer, header, msg), now)
         !now && w.gcflag && flush_gc_msgs(w)
@@ -340,15 +340,16 @@ function handle_unread(w::Worker, now::Bool)
     return nothing
 end
 
-# A `take!` that was interrupted has to end before `w` gets what is sent later, such as a `put!`. The
-# order in which tasks get `send_lock` doesn't ensure this, so whoever has it sends this first.
-function send_abandoned_takes(w::Worker, now::Bool)
+# A `take!` that was interrupted has to end before `w` gets what is sent later, such as a `put!`, and
+# the other way round. The order in which tasks get `send_lock` doesn't ensure this, so whoever has it
+# sends this first.
+function send_abandoned_calls(w::Worker, now::Bool)
     calls = @lock w.msg_lock begin
-        isempty(w.abandoned_takes) && return nothing
-        copy(w.abandoned_takes)
+        isempty(w.abandoned_calls) && return nothing
+        copy(w.abandoned_calls)
     end
-    parts = serialize_to_parts(w.w_serializer, MsgHeader(), RemoteDoMsg(cancel_takes, (in(calls),), (;)))
-    @lock w.msg_lock deleteat!(w.abandoned_takes, 1:length(calls))
+    parts = serialize_to_parts(w.w_serializer, MsgHeader(), RemoteDoMsg(cancel_calls, (calls,), (;)))
+    @lock w.msg_lock deleteat!(w.abandoned_calls, 1:length(calls))
     send_parts(w, parts, now)
     return nothing
 end

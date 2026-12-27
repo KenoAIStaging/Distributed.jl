@@ -1317,8 +1317,9 @@ end
     @test fetch(only(takes)) == 2
 end
 
-# If the caller of a remote take! doesn't wait any more, the next value is for others
-@testset "take! on a RemoteChannel whose caller is gone" begin
+# If the caller of a remote take! doesn't wait any more, the next value is for others. An interrupted
+# put! stores nothing. But if its caller has exited, others can still use the value.
+@testset "take! and put! whose caller is gone" begin
     function test_next_value(rc, producer)
         is_there = timedwait(() -> isready(rc), 60) === :ok
         @test is_there
@@ -1328,33 +1329,71 @@ end
         end
     end
 
-    @testset "exited, Channel($size)" for size in (0, 10)
+    @testset "exited" begin
         wid = only(addprocs_with_testenv(1))
-        rc = RemoteChannel(() -> Channel{Int}(size))
-        remotecall(take!, wid, rc)
-        remotecall_fetch(+, wid, 1, 1) # the owner gets the take! before the reply to this
+        channels = (Channel{Int}(0), Channel{Int}(10))
+        rcs = map(c -> RemoteChannel(() -> c), channels)
+        full = Channel{Int}(1)
+        put!(full, 1)
+        foreach(rc -> remotecall(take!, wid, rc), rcs)
+        remotecall(put!, wid, RemoteChannel(() -> full), 2)
+        waiting = (channels[1].cond_take, channels[2].cond_take, full.cond_put)
+        @test timedwait(() -> !any(isempty, waiting), 60) === :ok
         rmprocs(wid)
-        test_next_value(rc, remotecall(put!, myid(), rc, 1))
+        for rc in rcs
+            test_next_value(rc, remotecall(put!, myid(), rc, 1))
+        end
+        @test take!(full) == 1
+        @test timedwait(() -> isready(full), 60) === :ok && take!(full) == 2
     end
 
-    @testset "interrupted, $(typeof(f()))" for f in (() -> Channel{Int}(10), () -> Channel{Int}(0),
-                                                     () -> WrappedChannel(Channel{Int}(0))),
-                                               by_token in (true, false)
-        rc = RemoteChannel(f, id_other)
+    # Interrupt `call`, which waits in the process `id_other`, and then call `next`. While this task
+    # holds the lock, only its own messages are sent. So those of `next` would overtake a message about
+    # the interrupt that another task has to send.
+    function interrupt_call(next, call; by_token)
         source = Base.CancellationTokenSource()
         t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
-            @async take!(rc)
+            @async call()
         end
         yield()
         remotecall_fetch(+, id_other, 1, 1)
-        # While this task holds the lock, only its own messages are sent. So the put! would overtake
-        # a message about the interrupt that another task has to send.
-        producer = @lock Distributed.worker_from_id(id_other).send_lock begin
+        @lock Distributed.worker_from_id(id_other).send_lock begin
             by_token ? Base.cancel!(source) : schedule(t, InterruptException(); error=true)
             @test_throws TaskFailedException wait(t)
+            next()
+        end
+    end
+
+    @testset "interrupted, $(typeof(f()))" for (f, size) in ((() -> Channel{Int}(1), 1),
+                                                             (() -> Channel{Int}(0), 0),
+                                                             (() -> WrappedChannel(Channel{Int}(0)), 0)),
+                                               by_token in (true, false)
+        rc = RemoteChannel(f, id_other)
+        producer = interrupt_call(() -> take!(rc); by_token) do
             remotecall(put!, id_other, rc, 1)
         end
         test_next_value(rc, producer)
+
+        size == 1 && put!(rc, 1)
+        interrupt_call(() -> put!(rc, 2); by_token) do
+            size == 1 && remotecall(take!, id_other, rc)
+            remotecall(put!, id_other, rc, 3)
+        end
+        @test take!(rc) == 3
+        @test !isready(rc)
+    end
+
+    # The owner makes a new channel, so the put! has to wait before it gets to its own
+    @testset "interrupted, put! waits for another channel" begin
+        rc = RemoteChannel(() -> Channel{Int}(1), id_other)
+        remotecall_fetch(Core.eval, id_other, Main, :(make_channel = Base.Event(); nothing))
+        new_channel = @async RemoteChannel(() -> (wait(Main.make_channel); Channel{Int}(1)), id_other)
+        yield()
+        interrupt_call(() -> put!(rc, 1); by_token=true) do
+            remote_do(Core.eval, id_other, Main, :(notify(make_channel)))
+        end
+        wait(new_channel)
+        @test !isready(rc)
     end
 end
 

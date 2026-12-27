@@ -103,7 +103,7 @@ end
 @enum WorkerState W_CREATED W_CONNECTED W_TERMINATING W_TERMINATED W_UNKNOWN_STATE
 mutable struct Worker
     id::Int
-    msg_lock::ReentrantLock # guards `del_msgs`, `add_msgs`, `gcflag`, the next two, and `abandoned_takes`
+    msg_lock::ReentrantLock # guards `del_msgs`, `add_msgs`, `gcflag`, the next two, and `abandoned_calls`
     del_msgs::Array{Any,1} # XXX: Could del_msgs and add_msgs be Channels?
     add_msgs::Array{Any,1}
     # Numbers of messages that could not be read, until the next message is sent, see `handle_unread`:
@@ -119,7 +119,7 @@ mutable struct Worker
     # the task that writes the last message, what cancels it, and whether its caller was interrupted
     # and does not wait for it any more; `nothing` once the caller knows that the task is done
     @atomic pending_send::Union{Nothing, Tuple{Task, Base.CancellationTokenSource, Bool}}
-    abandoned_takes::Vector{RRID} # `take!`s that were interrupted here, but not yet in the process
+    abandoned_calls::Vector{RRID} # calls that were interrupted here, but not yet in the process
 
     r_stream::IO
     w_stream::IO
@@ -1371,7 +1371,7 @@ function deregister_worker(pg, pid)
         unregister_worker_streams(w)
 
         # again, as more can have started since `message_handler_loop` did this
-        cancel_takes(call -> call.whence == pid)
+        cancel_calls_of_exited(pid)
 
         if myid() == 1 && (myrole() === :master) && isdefined(w, :config)
             # Notify the cluster manager of this workers death

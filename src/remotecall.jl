@@ -617,7 +617,10 @@ function store_result(oid::RRID, v)
     nothing
 end
 
-function remotecall_fetch(f, w::Worker, args...; kwargs...)
+remotecall_fetch(f, w::Worker, args...; kwargs...) = call_fetch(f, w, args, kwargs)
+
+# If `cancellable`, and this is interrupted, `w` is told to end the call, see `cancellable_call`.
+function call_fetch(f, w::Worker, args, kwargs; cancellable::Bool=false)
     # can be weak, because the program will have no way to refer to the Ref
     # itself, it only gets the result.
     oid = RRID()
@@ -626,6 +629,9 @@ function remotecall_fetch(f, w::Worker, args...; kwargs...)
     v = try
         send_msg(w, MsgHeader(RRID(0,0), oid), CallMsg{:call_fetch}(f, args, kwargs))
         take!(rv)
+    catch
+        cancellable && abandon_call(w, oid)
+        rethrow()
     finally
         forget_result(oid)
     end
@@ -725,7 +731,7 @@ Keyword arguments, if any, are passed through to `f`.
 remote_do(f, id::Integer, args...; kwargs...) = remote_do(f, worker_from_id(id), args...; kwargs...)
 
 # have the owner of rr call f on it
-function call_on_owner(f, rr::AbstractRemoteRef, args...)
+function call_on_owner(f, rr::AbstractRemoteRef, args...; cancellable::Bool=false)
     # `f` only gets the id: keep `rr` alive until it returns, or its finalizer
     # could delete the owner's value and `f` would create and wait on a fresh one.
     GC.@preserve rr begin
@@ -733,7 +739,7 @@ function call_on_owner(f, rr::AbstractRemoteRef, args...)
         if rr.where == myid()
             f(rid, args...)
         else
-            remotecall_fetch(f, rr.where, rid, args...)
+            call_fetch(f, worker_from_id(rr.where)::Worker, (rid, args...), (;); cancellable)
         end
     end
 end
@@ -863,10 +869,17 @@ end
 
 put!(rv::RemoteValue, args...) = put!(rv.c, args...)
 function put_ref(rid, caller, args...)
+    if myid() != caller
+        # with `lookup_ref`, as that can wait, too
+        cancellable_call(needs_caller=false) do
+            put!(lookup_ref(rid), args...)
+        end
+        return nothing
+    end
     rv = lookup_ref(rid)
     put!(rv, args...)
     synctake = rv.synctake
-    if myid() == caller && synctake !== nothing
+    if synctake !== nothing
         # Wait till a "taken" value is serialized out - github issue #29932
         if synctake isa RemoteTakes
             for t in sending_tasks(synctake)
@@ -886,13 +899,21 @@ end
 Store a set of values to the [`RemoteChannel`](@ref).
 If the channel is full, blocks until space is available.
 Return the first argument.
+
+If the call is interrupted while it waits for space, the values are not stored. But if another process
+owns the channel, and space becomes available before it learns of the interrupt, they are.
 """
-put!(rr::RemoteChannel, args...) = (call_on_owner(put_ref, rr, myid(), args...); rr)
+put!(rr::RemoteChannel, args...) = (call_on_owner(put_ref, rr, myid(), args...; cancellable=true); rr)
 
 # take! is not supported on Future
 
 take!(rv::RemoteValue, args...) = take!(rv.c, args...)
 function take_ref(rid, caller, args...)
+    myid() == caller && return take_value(rid, caller, args...)
+    return cancellable_call(take_value, rid, caller, args...; needs_caller=true)
+end
+
+function take_value(rid, caller, args...)
     rv = lookup_ref(rid)
     if myid() != caller && rv.synctake isa RemoteTakes
         return remote_take!(rv.synctake::RemoteTakes, rv.c, args...)
@@ -942,45 +963,56 @@ function sending_tasks(takes::RemoteTakes)
     end
 end
 
-# What cancels the `take!`s that run here for other processes, by the id that the caller gave the call.
-# If the caller doesn't wait any more, its `take!` has to end, or it takes a value that nobody gets.
-const take_sources = Dict{RRID, Base.CancellationTokenSource}()
-const take_sources_lock = ReentrantLock()
+# Calls that run here for other processes and that `cancel_calls` can end, by the id that the caller
+# gave the call: what cancels them, and whether they need their caller, see `cancellable_call`.
+const cancellable_calls = Dict{RRID, Tuple{Base.CancellationTokenSource, Bool}}()
+const cancellable_calls_lock = ReentrantLock()
 
-function cancellable_take_ref(rid, call::RRID, args...)
-    caller = call.whence
+# Call `f(args...)` as (a part of) what another process has called here with `call_fetch`. This ends if
+# the caller is interrupted: otherwise a `take!` takes a value that nobody gets, and a `put!` stores a
+# value again if it is repeated. If the caller has exited, it ends only if `needs_caller`: somebody
+# else can still use the value of a `put!`.
+function cancellable_call(f, args...; needs_caller::Bool)
+    call = task_local_storage(:distributed_call)::RRID
     source = Base.CancellationTokenSource(Base.CANCEL_TOKEN[])
-    @lock take_sources_lock take_sources[call] = source
+    @lock cancellable_calls_lock cancellable_calls[call] = (source, needs_caller)
     try
         # `deregister_worker` cancels `source` if the caller exits after this
-        haskey(map_pid_wrkr, caller) || throw(ProcessExitedException(caller))
+        needs_caller && !haskey(map_pid_wrkr, call.whence) && throw(ProcessExitedException(call.whence))
         return Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
-            take_ref(rid, caller, args...)
+            f(args...)
         end
     finally
         # shielded, as waiting for a lock throws in a cancelled scope
-        lock(take_sources_lock; cancel=nothing) do
-            delete!(take_sources, call)
+        lock(cancellable_calls_lock; cancel=nothing) do
+            delete!(cancellable_calls, call)
         end
     end
 end
 
-function cancel_takes(f)
-    sources = @lock take_sources_lock [source for (call, source) in take_sources if f(call)]
+function cancel_calls(calls::Vector{RRID})
+    sources = @lock cancellable_calls_lock [cancellable_calls[call][1] for call in calls
+                                            if haskey(cancellable_calls, call)]
     foreach(Base.cancel!, sources)
     return nothing
 end
 
-# Tell the owner that the caller of a `take!` was interrupted. The caller doesn't wait until this is
-# sent, because that can take long if the owner is busy. But no later message overtakes it.
-function abandon_take(w::Worker, call::RRID)
+function cancel_calls_of_exited(pid)
+    calls = @lock cancellable_calls_lock [call for (call, (_, needs_caller)) in cancellable_calls
+                                          if needs_caller && call.whence == pid]
+    return cancel_calls(calls)
+end
+
+# Tell `w` that the caller of a cancellable call was interrupted. The caller doesn't wait until this is
+# sent, because that can take long if `w` is busy. But no later message overtakes it.
+function abandon_call(w::Worker, call::RRID)
     # shielded, as the caller's scope may be cancelled
     Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
-        @lock w.msg_lock push!(w.abandoned_takes, call)
+        @lock w.msg_lock push!(w.abandoned_calls, call)
         @async try
             send_msg(w, MsgHeader(), nothing)
         catch
-            # the owner has exited, and the channel is gone
+            # `w` has exited
         end
     end
     return nothing
@@ -995,19 +1027,8 @@ removing the value(s) in the process.
 If the call is interrupted, or the calling process exits, while a value is on its way from the
 process that owns the channel, this value is lost.
 """
-function take!(rr::RemoteChannel, args...)
-    owner = rr.where
-    owner == myid() && return call_on_owner(take_ref, rr, owner, args...)::eltype(rr)
-    w = worker_from_id(owner)::Worker
-    call = RRID()
-    v = try
-        call_on_owner(cancellable_take_ref, rr, call, args...)
-    catch e
-        e isa Union{RemoteException, ProcessExitedException} || abandon_take(w, call)
-        rethrow()
-    end
-    return v::eltype(rr)
-end
+take!(rr::RemoteChannel, args...) =
+    call_on_owner(take_ref, rr, myid(), args...; cancellable=true)::eltype(rr)
 
 # close and isopen are not supported on Future
 

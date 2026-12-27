@@ -348,7 +348,7 @@ function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
             # End its `take!`s before this wakes `rmprocs`, because a `put!` can follow at once. What
             # they return is dropped, as the streams are not registered any more.
             unregister_worker_streams(werr)
-            cancel_takes(call -> call.whence == wpid)
+            cancel_calls_of_exited(wpid)
             set_worker_state(werr, W_TERMINATED)
 
             # If unhandleable error occurred talking to pid 1, exit
@@ -411,6 +411,7 @@ function handle_msg(msg::CallMsg{:call}, header, r_stream, w_stream, version)
 end
 function handle_msg(msg::CallMsg{:call_fetch}, header, r_stream, w_stream, version)
     errormonitor(@async begin
+        task_local_storage(:distributed_call, header.notify_oid) # for `cancellable_call`
         v = run_work_thunk(()->run_under_interrupt_scope(()->invokelatest(msg.f, msg.args...; msg.kwargs...)), false)
         if isa(v, SyncTake)
             try

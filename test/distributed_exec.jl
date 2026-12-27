@@ -1766,8 +1766,16 @@ end
             rmprocs_first || (removal = @async rmprocs(pid))
             @test timedwait(() -> istaskdone(removal), 60) === :ok
             @test !(pid in procs())
-            touch(file)
-            @test timedwait(() -> !isfile(file), 60) === :ok
+            if Sys.iswindows()
+                # A pending write can hold up `close` there until the worker has been killed. And if the
+                # connection is reset, the worker loses the messages that it hasn't read yet, such as the
+                # call that waits for the file. In both cases, nothing removes the file.
+                @test timedwait(() -> process_exited(worker.config.process), 60) === :ok
+                rm(file; force=true)
+            else
+                touch(file)
+                @test timedwait(() -> !isfile(file), 60) === :ok
+            end
         end
 
         # ^C ends a script that is sending, although the exit hooks run in the task that writes the

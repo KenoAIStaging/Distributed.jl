@@ -1780,7 +1780,7 @@ end
                 a = zeros(8 * 10^6)
                 remotecall_fetch(length, pid, a)
                 remote_do(pid) do
-                    while !isfile($(repr(file)))
+                    while isdir($(repr(dir))) && !isfile($(repr(file)))
                         Libc.systemsleep(0.01)
                     end
                 end
@@ -3294,7 +3294,7 @@ end
                 remotecall_fetch(length, pid, a)
                 remote_do(pid) do
                     redirect_stderr(devnull)  # losing the connection is an error
-                    while !isfile($(repr(file)))
+                    while isdir($(repr(dir))) && !isfile($(repr(file)))
                         Libc.systemsleep(0.01)
                         Base.@cancel_check  # `exit` interrupts it
                     end

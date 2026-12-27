@@ -145,7 +145,7 @@ function pmap(f, p::AbstractWorkerPool, c; distributed=true, batch_size=1, on_er
 
         # process errors if any.
         if handle_errors
-            process_batch_errors!(p, f_orig, results, on_error, retry_delays, retry_check)
+            results = process_batch_errors(p, f_orig, results, on_error, retry_delays, retry_check)
         end
 
         return results
@@ -218,17 +218,11 @@ asyncmap_batch(f) = batch -> asyncmap(x->f(x...), batch)
 extract_exception(e) = isa(e, RemoteException) ? e.captured.ex : e
 
 
-function process_batch_errors!(p, f, results, on_error, retry_delays, retry_check)
+function process_batch_errors(p, f, results, on_error, retry_delays, retry_check)
     # Handle all the ones in error in another pmap, with batch size set to 1
-    reprocess = Tuple{Int,BatchProcessingError}[]
-    for (idx, v) in enumerate(results)
-        if isa(v, BatchProcessingError)
-            push!(reprocess, (idx,v))
-        end
-    end
+    errors = [v for v in results if v isa BatchProcessingError]
 
-    if length(reprocess) > 0
-        errors = [x[2] for x in reprocess]
+    if length(errors) > 0
         exceptions = Any[x.ex for x in errors]
         state = iterate(retry_delays)
         state !== nothing && (state = state[2])
@@ -245,11 +239,12 @@ function process_batch_errors!(p, f, results, on_error, retry_delays, retry_chec
             end
         end
 
-        for (idx, v) in enumerate(error_processed)
-            results[reprocess[idx][1]] = v
-        end
+        # Don't write to `results`: the element type is what fits the errors, too, such as
+        # `BatchProcessingError` if all elements failed, and it can be a tuple.
+        new_values = Iterators.Stateful(error_processed)
+        results = map(v -> v isa BatchProcessingError ? popfirst!(new_values) : v, results)
     end
-    nothing
+    return results
 end
 
 """

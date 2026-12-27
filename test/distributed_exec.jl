@@ -1781,7 +1781,8 @@ end
 
 # A call that is interrupted while its message is being sent ends, and the message is still sent whole
 @testset "interrupted while sending" begin
-    # Returns when `pid`, which doesn't read until `file` exists, has got only a part of the message
+    # Returns when `pid`, which doesn't read until `file` exists, has got only a part of the message.
+    # Windows can take a message of any size from us at once, so there it may have been sent already.
     function start_large_call(pid, file)
         remote_do(pid) do
             while !isfile(file)
@@ -1795,7 +1796,11 @@ end
         end
         stream = Distributed.worker_from_id(pid).w_stream
         unsent() = ccall(:uv_stream_get_write_queue_size, Csize_t, (Ptr{Cvoid},), stream.handle)
-        @test timedwait(() -> unsent() > 0, 60) === :ok
+        if Sys.iswindows()
+            timedwait(() -> unsent() > 0, 1)
+        else
+            @test timedwait(() -> unsent() > 0, 60) === :ok
+        end
         return call, source
     end
     mktempdir() do dir
@@ -1839,9 +1844,9 @@ end
             @test timedwait(() -> istaskdone(removal), 60) === :ok
             @test !(pid in procs())
             if Sys.iswindows()
-                # A pending write can hold up `close` there until the worker has been killed. And if the
-                # connection is reset, the worker loses the messages that it hasn't read yet, such as the
-                # call that waits for the file. In both cases, nothing removes the file.
+                # If the whole message has been sent, `rmprocs` waited until the worker was killed. If
+                # not, it closed the connection, and then the worker can lose the messages that it hasn't
+                # read yet, such as the call that waits for the file. So maybe nothing removes the file.
                 @test timedwait(() -> process_exited(worker.config.process), 60) === :ok
                 rm(file; force=true)
             else

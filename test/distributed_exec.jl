@@ -436,6 +436,17 @@ end
 test_finalize_while_locked(id_me)
 test_finalize_while_locked(id_other)
 
+# A finalizer can run in a cancelled scope. The message to the owner must still be sent, also if the
+# task that sends it has to wait for a lock.
+let f = remotecall_wait(identity, id_other, :OK), rrid = remoteref_id(f), source = Base.CancellationTokenSource()
+    Base.cancel!(source)
+    @lock Distributed.worker_from_id(id_other).msg_lock begin
+        Base.ScopedValues.with(() -> finalize(f), Base.CANCEL_TOKEN => Base.CancellationToken(source))
+        sleep(0.1)
+    end
+    @test poll_while(() -> has_ref(id_other, rrid); timeout_seconds=10)
+end
+
 # if sent to another worker, it should not be deleted till the other worker has also finalized.
 let wid1 = workers()[1],
     wid2 = workers()[2],

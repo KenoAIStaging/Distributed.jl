@@ -468,9 +468,10 @@ function process_worker(rr)
     w = worker_from_id(rr.where)::Worker
     msg = (remoteref_id(rr), myid())
 
-    # Needs to acquire a lock on the del_msg queue
-    T = @async begin
-        publish_del_msg!($w, $msg)
+    # Needs to acquire a lock on the del_msg queue. Shielded from cancellation: a finalizer runs in the
+    # scope of whatever task it interrupts, and nothing else would send this message.
+    T = Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+        @async publish_del_msg!($w, $msg)
     end
     Base.errormonitor(T)
 

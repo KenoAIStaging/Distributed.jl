@@ -24,13 +24,35 @@ mutable struct WorkerPool <: AbstractWorkerPool
     workers::Set{Int}
     ref::RemoteChannel
 
-    WorkerPool(c::Channel, ref::RemoteChannel) = new(c, Set{Int}(), ref)
+    WorkerPool(c::Channel, ref::RemoteChannel, workers::Set{Int}=Set{Int}()) = new(c, workers, ref)
+end
+
+# What the `ref` of a pool points to. Other processes can still use the pool when the process that owns
+# it doesn't any more, so this keeps the contents. If it kept the pool itself, which has the `ref`,
+# neither would ever be freed.
+mutable struct OwnedPool
+    const channel::Channel{Int}
+    const workers::Set{Int}
+    pool::WeakRef
 end
 
 function WorkerPool()
     wp = WorkerPool(Channel{Int}(typemax(Int)), RemoteChannel())
-    put!(wp.ref, WeakRef(wp))
+    put!(wp.ref, OwnedPool(wp.channel, wp.workers, WeakRef(wp)))
     wp
+end
+
+# The pool with this `ref`, in the process that owns it. Make it again if it has been garbage collected.
+function owned_pool(ref::RemoteChannel)
+    owned = fetch(ref)::OwnedPool
+    @lock client_refs begin
+        pool = owned.pool.value
+        if pool === nothing
+            pool = WorkerPool(owned.channel, ref, owned.workers)
+            owned.pool = WeakRef(pool)
+        end
+        return pool::WorkerPool
+    end
 end
 
 """
@@ -69,9 +91,8 @@ end
 
 function deserialize(S::AbstractSerializer, t::Type{T}) where {T<:WorkerPool}
     ref = deserialize(S)
-    # The process that owns the pool gets the pool itself, unless it has been garbage collected.
-    pool = ref.where == myid() && isready(ref) ? fetch(ref).value : nothing
-    return pool === nothing ? T(ref) : pool::T
+    # The process that owns the pool gets the pool itself.
+    return ref.where == myid() && isready(ref) ? owned_pool(ref)::T : T(ref)
 end
 
 wp_local_push!(pool::AbstractWorkerPool, w::Int) = (push!(pool.workers, w); put!(pool.channel, w); pool)
@@ -184,7 +205,7 @@ for (func, rt) = ((:length, Int), (:isready, Bool), (:workers, Vector{Int}), (:n
     @eval begin
         function ($func)(pool::WorkerPool)
             if pool.ref.where != myid()
-                return remotecall_fetch(ref->($func_local)(fetch(ref).value), pool.ref.where, pool.ref)::$rt
+                return remotecall_fetch(ref->($func_local)(owned_pool(ref)), pool.ref.where, pool.ref)::$rt
             else
                 return ($func_local)(pool)
             end
@@ -198,7 +219,7 @@ end
 function push!(pool::WorkerPool, w::Int)
     owner = pool.ref.where
     owner == myid() && return wp_local_push!(pool, w)
-    return remotecall_fetch((ref, w)->wp_local_push!(fetch(ref).value, w), owner, pool.ref, w)
+    return remotecall_fetch((ref, w)->wp_local_push!(owned_pool(ref), w), owner, pool.ref, w)
 end
 push!(pool::AbstractWorkerPool, w::Int) = wp_local_push!(pool, w)
 
@@ -210,7 +231,7 @@ push!(pool::AbstractWorkerPool, w::Int) = wp_local_push!(pool, w)
 function take!(pool::WorkerPool)
     owner = pool.ref.where
     owner == myid() && return wp_local_take!(pool)
-    f = ref -> cancellable_call(r -> wp_local_take!(fetch(r).value), ref; needs_caller=true)
+    f = ref -> cancellable_call(r -> wp_local_take!(owned_pool(r)), ref; needs_caller=true)
     w = worker_from_id(owner)::Worker
     oid = RRID()
     Base.@cancel_check  # before the task, which is shielded
@@ -232,7 +253,7 @@ take!(pool::AbstractWorkerPool) = wp_local_take!(pool)
 function put!(pool::WorkerPool, w::Int)
     owner = pool.ref.where
     owner == myid() && return wp_local_put!(pool, w)
-    f = (ref, w)->wp_local_put!(fetch(ref).value, w)
+    f = (ref, w)->wp_local_put!(owned_pool(ref), w)
     t = shielded_task(() -> remotecall_fetch(f, owner, pool.ref, w))
     wait(t; throw=false)
     istaskfailed(t) && throw(t.result)

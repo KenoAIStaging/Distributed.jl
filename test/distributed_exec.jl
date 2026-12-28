@@ -1013,6 +1013,24 @@ w = take!(wp)
 @test remotecall_fetch(remotecall_fetch, id_other, put!, id_me, wp, w) == w
 @test timedwait(() -> Base.n_avail(wp.channel) == 2, 60) === :ok
 
+# a pool that is still used here when the process that owns it has garbage collected it
+let wp = remotecall_fetch(Core.eval, id_other, Main, :(WorkerPool([$id_other]))), rrid = remoteref_id(wp.ref)
+    remotecall_fetch(GC.gc, id_other)
+    @test length(wp) == 1
+    @test take!(wp) == id_other
+    remotecall_fetch(GC.gc, id_other)
+    @test !isready(wp)
+    put!(wp, id_other)
+    @test remotecall_fetch(+, wp, 1, 1) == 2
+    push!(wp, id_me)
+    remotecall_fetch(GC.gc, id_other)
+    @test sort(workers(wp)) == sort([id_me, id_other])
+    @test remotecall_fetch(wp -> wp.workers, id_other, wp) == Set([id_me, id_other])
+    # it is freed when nobody uses it any more
+    finalize(wp.ref)
+    @test poll_while(() -> (remotecall_fetch(GC.gc, id_other); has_ref(id_other, rrid)))
+end
+
 # wait on worker pool
 wp = WorkerPool(2:2)
 w = take!(wp)

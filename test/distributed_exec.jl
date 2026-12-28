@@ -2241,7 +2241,11 @@ end
         end
         call = @async remotecall_fetch(length, worker.id, zeros(8 * 10^6))
         unsent() = ccall(:uv_stream_get_write_queue_size, Csize_t, (Ptr{Cvoid},), worker.w_stream.handle)
-        @test timedwait(() -> unsent() > 0, 60) === :ok
+        if Sys.iswindows() # can take a message of any size from us at once
+            timedwait(() -> unsent() > 0, 1)
+        else
+            @test timedwait(() -> unsent() > 0, 60) === :ok
+        end
 
         removal = @async rmprocs(worker.id; waitfor=1)
         @test timedwait(() -> istaskdone(removal), 60) === :ok
